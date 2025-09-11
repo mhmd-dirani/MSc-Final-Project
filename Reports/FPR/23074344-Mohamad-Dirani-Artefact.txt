@@ -1,0 +1,2797 @@
+# sim_app/astar_env.py
+"""
+A* planning environment and grid/world conversions.
+
+- meters_to_grid / grid_to_meters: convert between world meters and grid cells.
+- AStarEnvironment: wraps a cost/occupancy grid with neighbor expansion,
+  soft costs, and an optional proximity penalty to keep paths away from walls.
+"""
+
+import math
+import numpy as np
+from sim_app.shared import MAP_RESOLUTION as DEFAULT_RES
+
+
+
+# Conversions
+
+def meters_to_grid(x: float, y: float, grid: np.ndarray, res: float) -> tuple[int, int]:
+    """Convert world (x, y) in meters to integer grid indices (cx, cy)."""
+    cx = int(grid.shape[1] // 2 + x / res)
+    cy = int(grid.shape[0] // 2 + y / res)
+    return cx, cy
+
+
+def grid_to_meters(cx: int, cy: int, grid: np.ndarray, res: float) -> tuple[float, float]:
+    """Convert integer grid indices (cx, cy) to world (x, y) in meters."""
+    x = (cx - grid.shape[1] // 2) * res
+    y = (cy - grid.shape[0] // 2) * res
+    return x, y
+
+
+ 
+# A* Environment
+ 
+
+class AStarEnvironment:
+    """
+    A* search environment over a 2D grid.
+
+    Args:
+        grid: 2D array. If occupancy → 0=free, 1=occupied.
+              If cost     → values in [0,1] where 0 is free and 1 is very costly.
+        start_grid: (cx, cy) start cell.
+        goal_grid:  (cx, cy) goal cell.
+        res: meters per cell (defaults to shared.MAP_RESOLUTION).
+        block_threshold: cells with value >= threshold are treated as hard obstacles.
+        soft_cost_gain: if provided, scales the underlying grid cost into step cost.
+        proximity_k_cells: Chebyshev ring radius (in cells) for proximity penalty.
+        proximity_cost_gain: extra cost per ring (>=0).
+
+    Notes:
+        - Proximity penalty keeps solutions away from walls/obstacles even if
+          the base grid is binary. It scans up to `proximity_k_cells` rings
+          around each neighbor to find the nearest blocked cell.
+    """
+
+    def __init__(
+        self,
+        grid: np.ndarray,
+        start_grid,
+        goal_grid,
+        res: float | None = None,
+        block_threshold: float = 0.99,
+        soft_cost_gain: float | None = None,
+        
+        proximity_k_cells: int | None = None,   # ring radius in cells
+        proximity_cost_gain: float = 0.0,       # extra cost per ring (>=0)
+    ):
+        self.grid = grid.astype(np.float32, copy=False)
+        self.H, self.W = self.grid.shape
+        self.res = res if res is not None else DEFAULT_RES
+
+        self.agent_dict = {"robot": {"start": start_grid, "goal": goal_grid}}
+        self.block_threshold = float(block_threshold)
+        self.soft_cost_gain = soft_cost_gain
+
+        # Precompute a binary "blocked" mask once
+        self._blocked = (self.grid >= self.block_threshold).astype(np.uint8)
+
+        # Proximity penalty config
+        self.proximity_k = int(proximity_k_cells) if proximity_k_cells else 0
+        self.proximity_cost_gain = float(proximity_cost_gain)
+
+     
+    # A* Interface
+     
+
+    def is_at_goal(self, pos, agent_name) -> bool:
+        """Return True if `pos` equals the agent's goal cell."""
+        return pos == self.agent_dict[agent_name]["goal"]
+
+    def admissible_heuristic(self, pos, agent_name) -> float:
+        """Octile distance (Chebyshev with diagonal weight)."""
+        goal = self.agent_dict[agent_name]["goal"]
+        dx = abs(pos[0] - goal[0])
+        dy = abs(pos[1] - goal[1])
+        return max(dx, dy) + (math.sqrt(2) - 1) * min(dx, dy)
+
+    # --- Chebyshev ring scan to nearest blocked cell up to k rings ---
+    def _chebyshev_dist_to_blocked(self, x: int, y: int) -> int | None:
+        """
+        Return d in [1..k] if a blocked cell exists within Chebyshev distance d; else None.
+        Scans ring borders only for speed.
+        """
+        if self.proximity_k <= 0:
+            return None
+        H, W = self.H, self.W
+        for d in range(1, self.proximity_k + 1):
+            x0, x1 = max(0, x - d), min(W, x + d + 1)
+            y0, y1 = max(0, y - d), min(H, y + d + 1)
+            # top & bottom rows
+            if self._blocked[y0, x0:x1].any() or self._blocked[y1 - 1, x0:x1].any():
+                return d
+            # left & right cols (excluding corners already checked)
+            if self._blocked[y0 + 1:y1 - 1, x0].any() or self._blocked[y0 + 1:y1 - 1, x1 - 1].any():
+                return d
+        return None
+
+    def get_neighbors(self, pos):
+        """
+        8-connected neighbors with step cost:
+          - 1.0 for cardinal moves, sqrt(2) for diagonals
+          - optional soft cost from grid values
+          - optional proximity penalty near blocked cells
+        Skips neighbors with grid >= block_threshold.
+        """
+        dirs = [(-1, 0), (1, 0), (0, -1), (0, 1),
+                (-1, -1), (-1, 1), (1, -1), (1, 1)]
+        out = []
+        for dx, dy in dirs:
+            nx, ny = pos[0] + dx, pos[1] + dy
+            if 0 <= nx < self.W and 0 <= ny < self.H:
+                g = self.grid[ny, nx]
+
+                # Hard block if cost >= threshold
+                if g >= self.block_threshold:
+                    continue
+
+                # Base step cost (diagonal vs straight)
+                step = math.sqrt(2) if dx and dy else 1.0
+
+                 
+                if self.soft_cost_gain is not None:
+                    step += self.soft_cost_gain * float(g)
+
+                # Proximity penalty if near blocked cells (even on binary grids)
+                if self.proximity_k > 0 and self.proximity_cost_gain > 0.0:
+                    d = self._chebyshev_dist_to_blocked(nx, ny)
+                    if d is not None:
+                        # closer => larger penalty; farther => smaller
+                        
+                        ring_weight = (self.proximity_k - d + 1)
+                        step += self.proximity_cost_gain * ring_weight
+
+                out.append(((nx, ny), step))
+        return out
+
+     
+    # Convenience
+     
+
+    def cell_to_meters(self, cell_xy: tuple[int, int]) -> tuple[float, float]:
+        """Convert a cell coordinate to meters."""
+        cx, cy = cell_xy
+        return grid_to_meters(cx, cy, self.grid, self.res)
+
+    def meters_to_cell(self, x: float, y: float) -> tuple[int, int]:
+        """Convert meters to a cell coordinate."""
+        return meters_to_grid(x, y, self.grid, self.res)
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/astar.py
+#
+# Adapted from:
+#   https://github.com/atb033/multi_agent_path_planning/blob/master/centralized/cbs/a_star.py
+# Author of original: Ashwin Bose (@atb033)
+#
+# Modifications by [Your Name]:
+# - Integrated with sim_app.shared to store latest_astar_path
+# - Added meters conversion via env.cell_to_meters
+# - Adjusted neighbor interface (get_neighbors returns (neighbor, cost))
+# - Simplified search loop for single-robot use case
+
+from sim_app import shared
+
+class AStar:
+    def __init__(self, env):
+        self.env = env
+        self.agent_dict = env.agent_dict
+        self.admissible_heuristic = env.admissible_heuristic
+        self.is_at_goal = env.is_at_goal
+        self.get_neighbors = env.get_neighbors
+
+    def reconstruct_path(self, came_from, current):
+        total_path = [current]
+        while current in came_from:
+            current = came_from[current]
+            total_path.append(current)
+        return total_path[::-1]
+
+    def search(self, agent_name):
+        initial_state = self.agent_dict[agent_name]["start"]
+        closed_set = set()
+        open_set = {initial_state}
+        came_from = {}
+        g_score = {initial_state: 0.0}
+        f_score = {initial_state: self.admissible_heuristic(initial_state, agent_name)}
+
+        while open_set:
+            current = min(open_set, key=lambda n: f_score.setdefault(n, float("inf")))
+            if self.is_at_goal(current, agent_name):
+                path = self.reconstruct_path(came_from, current)
+                # Convert to meters using the environment’s grid/res
+                shared.latest_astar_path = [self.env.cell_to_meters(p) for p in path]
+                print("\n🚦 A* planned path:")
+                for i, p in enumerate(path):
+                    print(f"  [{i}] Grid: {p} => Meters: {self.env.cell_to_meters(p)}")
+                return path
+
+            open_set.remove(current)
+            closed_set.add(current)
+
+            for neighbor, move_cost in self.get_neighbors(current):
+                if neighbor in closed_set:
+                    continue
+                tentative = g_score[current] + move_cost
+                if neighbor not in open_set or tentative < g_score.get(neighbor, float("inf")):
+                    came_from[neighbor] = current
+                    g_score[neighbor] = tentative
+                    f_score[neighbor] = tentative + self.admissible_heuristic(neighbor, agent_name)
+                    open_set.add(neighbor)
+        return False
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/check_nearest_robot.py
+"""
+Planning + execution utilities:
+- Build a planning grid (without footprint clearing).
+- Plan A* path for a given robot.
+- Choose the nearest idle robot to a goal.
+- Execute a planned path (excute) with replanning and abort handling.
+
+Notes:
+- Keeps original constants, prints, and function names (including 'excute').
+"""
+
+import asyncio
+import math
+import numpy as np
+from time import time  
+
+import sim_app.robot_motion as OmniRobotMotion
+from sim_app import shared
+from sim_app.astar import AStar
+from sim_app.astar_env import AStarEnvironment, grid_to_meters, meters_to_grid
+from sim_app.map_builder import get_planning_costmap
+from sim_app.path_executor import PathExecutor
+from sim_app.path_viz import plot_paths_once
+from sim_app.robot_controller import OmniRobotController
+
+
+ROBOT_IDS = ["Rob0", "Rob1", "Rob2"]
+ID_TO_MODEL = {"Rob0": "Omnirob0", "Rob1": "Omnirob1", "Rob2": "Omnirob2"}
+
+
+CLEAR_START_GOAL_RADIUS = 1
+
+
+ 
+# Planning grid
+ 
+
+def _current_planning_grid() -> np.ndarray:
+    if shared.global_occupancy is None or shared.global_occupancy.size == 0:
+        grid = np.zeros((shared.GRID_SIZE, shared.GRID_SIZE), dtype=np.float32)
+    else:
+        grid = get_planning_costmap(
+            inflation_radius_m=shared.INFLATION_RADIUS_M
+        ).astype(np.float32)
+
+    # force hard blocks from occupied_grids.txt ---
+    occ = shared.load_occupied_txt()
+    if occ:
+        H, W = grid.shape
+        
+        for (gx, gy) in occ:
+            if 0 <= gx < W and 0 <= gy < H:
+                grid[gy, gx] = 1.0  # hard block
+    return grid
+
+
+ 
+# Planner
+ 
+
+async def plan_path(start_pos, goal_pos, robot_name):
+    """
+    Plan an A* path in meters between start_pos and goal_pos for robot_name.
+    Returns (path_in_meters, planning_grid) or (None, None) if planning fails.
+    """
+    if not shared.FREEZE_MAP:
+        shared.ensure_map_covers(
+            [start_pos[0], goal_pos[0]],
+            [start_pos[1], goal_pos[1]],
+            margin_m=1.0,
+        )
+
+    grid = _current_planning_grid()
+    if grid.size == 0:
+        print("⛔ Planning grid is empty. Did you load the saved map?")
+        return None, None
+
+    res = shared.MAP_RESOLUTION
+    start_grid = meters_to_grid(start_pos[0], start_pos[1], grid, res)
+    goal_grid = meters_to_grid(goal_pos[0], goal_pos[1], grid, res)
+
+    H, W = grid.shape
+    for (gx, gy), tag in ((start_grid, "start"), (goal_grid, "goal")):
+        if not (0 <= gx < W and 0 <= gy < H):
+            print(f"⛔ {tag} grid {gx,gy} lies outside the loaded map {W}x{H}.")
+            return None, None
+
+    env = AStarEnvironment(
+        grid,
+        start_grid,
+        goal_grid,
+        res,
+        block_threshold=0.99,        # keep binary blocking strict
+        soft_cost_gain=None,         
+        proximity_k_cells=3,         # rings to look around each neighbor (3 * 0.20 = 0.60 m)
+        proximity_cost_gain=0.5,     # tune 0.5–2.0; higher = keeps farther from walls
+    )
+
+    path_g = await asyncio.to_thread(AStar(env).search, "robot")
+    if not path_g:
+        print("❌ No path found during planning!")
+        return None, None
+    # Validate against grid
+    bad = [(i, (gx, gy), float(grid[gy, gx])) for i, (gx, gy) in enumerate(path_g) if grid[gy, gx] >= 0.99]
+    if bad:
+        print("❌ Planner produced invalid path over hard blocks:", bad[:5], "…")
+        return None, None
+    path_m = [grid_to_meters(x, y, grid, res) for (x, y) in path_g]
+    print(f"🚦 A* planned path with {len(path_m)} waypoints.")
+    shared.latest_astar_path_by_robot[robot_name] = list(path_m)
+    return path_m, grid
+
+
+ 
+# Robot selection
+ 
+
+async def find_available_robot(sim, goal_pos):
+    """
+    Loop over Rob0/Rob1/Rob2, pick the nearest IDLE robot.
+    Returns (robot_id, start_pos) or (None, None).
+    """
+    candidates = []
+
+    for rid in ROBOT_IDS:
+        # treat missing status as idle
+        if shared.robot_status.get(rid) not in (None, "idle"):
+            continue
+
+        model = ID_TO_MODEL[rid]
+        ctrl = OmniRobotController(sim)
+        try:
+            await ctrl.init_handles(sim, robot_name=model)
+
+            try:
+                pos = await ctrl.get_position()
+            except TypeError:
+                pos = await ctrl.get_position(ctrl.robot)
+
+        except Exception as e:
+            print(f"⚠️ Skipping {rid} ({model}): {e}")
+            continue
+
+        dist = math.hypot(goal_pos[0] - pos[0], goal_pos[1] - pos[1])
+        candidates.append((rid, pos, dist))
+
+    if not candidates:
+        print("⛔ No available idle robots.")
+        return None, None
+
+    robot_id, start_pos, _ = min(candidates, key=lambda x: x[2])
+    print(f"✅ Nearest available robot: {robot_id} at {start_pos}")
+    return robot_id, start_pos
+
+
+ 
+# Execution
+ 
+
+async def excute(sim, start_pos, start_ori, robot_name, goal_pos):
+    """
+    Execute motion for `robot_name` from start_pos/orientation to goal_pos.
+    Handles replanning, aborts, and final state updates. Returns "DONE" or "FAILED".
+    """
+    model = ID_TO_MODEL.get(robot_name)
+    if not model:
+        print(f"⚠️ Unknown robot name: {robot_name}")
+        return "FAILED"
+
+    controller = OmniRobotController(sim)
+    await controller.init_handles(sim, robot_name=model)
+
+    shared.robot_name = robot_name
+    shared.robot_goal[robot_name] = tuple(goal_pos)
+    shared.robot_status[robot_name] = "busy"
+
+    motion = OmniRobotMotion.RobotMotion(sim, controller.wheels)  
+    max_replans = 8
+    for _ in range(max_replans):
+        # hard stop requested? stop wheels and exit
+        if shared.robot_abort.get(robot_name):
+            shared.robot_abort[robot_name] = False
+            await motion.stop()
+            shared.robot_status[robot_name] = "idle"
+            return "FAILED"
+
+        # A* offloaded so other robots can plan too
+        path_in_meters, plan_grid = await plan_path(start_pos, goal_pos, robot_name)
+
+        if not path_in_meters:
+            await motion.stop()
+            shared.robot_status[robot_name] = "idle"
+            return "FAILED"
+
+        executor = PathExecutor(sim, robot_name, controller.wheels, controller.robot, plan_grid)
+
+        # follow the path
+        result = await executor.follow_path(path_in_meters)
+
+        if shared.robot_abort.get(robot_name):
+            shared.robot_abort[robot_name] = False
+            await motion.stop()
+            shared.robot_status[robot_name] = "idle"
+            return "FAILED"
+
+        if result == "replanned":
+            start_pos = await controller.get_position()
+            continue
+
+        if result == "DONE":
+            await motion.stop()
+            shared.robot_status[robot_name] = "idle"
+             
+            return "DONE"
+
+        break
+
+    await motion.stop()
+    shared.robot_status[robot_name] = "idle"
+     
+    return "FAILED"
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/LLM.py
+"""
+Voice-driven command interface:
+- Listens via microphone, parses user intent with GPT, and writes command/goal files.
+- Supports move/status/stop/go_home/position/nearest_to_location and obstacle actions.
+"""
+
+import asyncio
+import difflib
+import json
+import os
+import time
+
+import pyttsx3
+import speech_recognition as sr
+from dotenv import load_dotenv
+from openai import OpenAI
+
+import sim_app.shared as shared
+
+
+ 
+# Setup
+ 
+
+load_dotenv()
+client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+recognizer = sr.Recognizer()
+engine = pyttsx3.init()
+
+# Files shared with main loop
+CMD_FILE = "shared_cmd.json"
+GOAL_FILE = "shared_goal.json"
+REPLY_FILE = "shared_reply.json"
+
+ 
+# Locations & robots
+ 
+
+# Location map
+location_map = {
+    "Meetings Table": (-1.500, -7.000),
+    "Office Table": (-2.000, 2.000),
+    "Cupboard A": (6.800, 1.000),
+    "Cupboard B": (3.800, 1.000),
+    "Cupboard C": (3.800, -3.000),
+    "Cupboard D": (6.800, -3.000),
+    "Meetings Rack": (-4.500, -4.000),
+    "Office Rack": (-4.500, 0.000),
+    "Rack A": (8.000, -5.000),
+    "Rack B": (5.000, -5.000),
+    "Rack C": (8.000, -8.500),
+    "Rack D": (5.000, -8.500),
+    "Rack 1": (3.000, -2.000),
+    "Rack 2": (3.000, -6.000),
+    "Rack 3": (3.000, -10.000),
+    "test" : (7.000, -0.700),
+}
+
+robot_list = ["Rob0", "Rob1", "Rob2"]
+
+
+ 
+# Speech helpers
+ 
+
+def speak(text: str) -> None:
+    """TTS helper: say and print the same text."""
+    print(text)
+    engine.say(text)
+    engine.runAndWait()
+
+
+def listen() -> str | None:
+    """Capture audio from mic and return a lowercase transcript (Google SR)."""
+    with sr.Microphone() as source:
+        print("Listening...")
+        audio = recognizer.listen(source)
+    try:
+        command = recognizer.recognize_google(audio)
+        print(f"You said: {command}")
+        return command.lower()
+    except sr.UnknownValueError:
+        speak("Sorry, I did not understand.")
+        return None
+    except sr.RequestError as e:
+        speak(f"Google Speech Recognition service error: {e}")
+        print("Troubleshooting tips:")
+        print("- Check your internet connection.")
+        print("- Make sure your firewall is not blocking Python.")
+        print("- Try running on a different network.")
+        return None
+
+
+ 
+# Parsing & mapping
+ 
+
+def parse_command_with_gpt(text: str):
+    """
+    The model returns ONE of these intent payloads:
+
+    {
+      "intent": "move",
+      "robot_id": "Rob1" | null,
+      "destination": "Meetings Table"
+    }
+
+    {
+      "intent": "status",
+      "robot_id": "Rob2" | null     # null => all
+    }
+
+    { "intent": "stop", "robot_id": "Rob1" }          # force stop
+    { "intent": "go_home", "robot_id": "Rob0" }       # return to start
+
+    {
+      "intent": "position",
+      "robot_id": "Rob2" | null     # null => all
+    }
+
+    {
+      "intent": "nearest_to_location",
+      "location_label": "Rack 1"
+    }
+
+    {
+      "intent": "obstacle_action",
+      "robot_id": "RobX" or null,
+      "action": "wait" | "continue" | "stop" | "go_home" | "set_goal",
+      "destination": "<valid location>" 
+    }
+    """
+    prompt = f"""
+You are a STRICT command parser. Output ONLY JSON (no prose, no code fences). Choose the single best intent.
+
+Valid location labels: {list(location_map.keys())}
+Valid robots: {robot_list}
+
+Return exactly one of these schemas:
+
+1) Move:
+{{
+  "intent": "move",
+  "robot_id": "RobX" or null,
+  "destination": "<one of the valid location labels>"
+}}
+
+2) Status query:
+{{ "intent": "status", "robot_id": "RobX" or null }}
+
+3) Force stop:
+{{ "intent": "stop", "robot_id": "RobX" }}
+
+4) Go back to start:
+{{ "intent": "go_home", "robot_id": "RobX" }}
+
+5) Position query:
+{{ "intent": "position", "robot_id": "RobX" or null }}
+
+6) Nearest robot to a named location:
+{{ "intent": "nearest_to_location", "location_label": "<valid location>" }}
+
+7) Obstacle control (when user says 'continue', 'wait', 'stop', 'go home', or sets a new goal during an obstacle pause):
+{{
+  "intent": "obstacle_action",
+  "robot_id": "RobX" or null,
+  "action": "wait" | "continue" | "stop" | "go_home" | "set_goal",
+  "destination": "<valid location>" 
+}}
+
+Rules:
+- If the user says 'continue', 'keep going', 'proceed', 'handle it', or 'resume' → use intent "obstacle_action" with action "continue".
+- If the user says 'wait' / 'hold on' → "obstacle_action" with action "wait".
+- If the user says 'stop' / 'abort' / 'cancel' → prefer intent "stop" (robot-directed), else "obstacle_action" with action "stop".
+- If the user says 'go home' / 'go back home' / 'return to base' → prefer intent "go_home", else "obstacle_action" with action "go_home".
+- Only use "move" when a valid location label is present. Never invent locations from arbitrary words like 'continue'.
+- Accept robot mentions like 'rob0', 'rob 0', 'robot0' as 'Rob0', etc.
+
+Examples (these are EXAMPLES ONLY; your output must be JSON for the current user text):
+
+User: "rob0 continue"
+→ {{ "intent": "obstacle_action", "robot_id": "Rob0", "action": "continue" }}
+
+User: "continue"
+→ {{ "intent": "obstacle_action", "robot_id": null, "action": "continue" }}
+
+User: "go back home rob2"
+→ {{ "intent": "go_home", "robot_id": "Rob2" }}
+
+User: "set a new goal to rack b for rob1"
+→ {{ "intent": "obstacle_action", "robot_id": "Rob1", "action": "set_goal", "destination": "Rack B" }}
+
+User: "nearest robot to meetings table"
+→ {{ "intent": "nearest_to_location", "location_label": "Meetings Table" }}
+
+Now parse only this user text:
+"{text}"
+
+Output JSON only.
+"""
+
+    response = client.chat.completions.create(
+        model="gpt-4o-mini", 
+        messages=[{"role": "user", "content": prompt}],
+    )
+    reply = response.choices[0].message.content.strip()
+
+    # Trim code fences or leading 'json'
+    if reply.startswith("```"):
+        reply = reply.split("```")[1].strip()
+    if reply.lower().startswith("json"):
+        reply = reply[4:].strip()
+
+    print("🤖 GPT Output:", reply)
+    return json.loads(reply)
+
+
+def fuzzy_label(label: str) -> str | None:
+    """Return the nearest valid location label, or None."""
+    if not label:
+        return None
+    keys = list(location_map.keys())
+    match = difflib.get_close_matches(label, keys, n=1, cutoff=0.5)
+    return match[0] if match else None
+
+
+def coords_for_label(label: str) -> tuple[str | None, tuple[float, float] | None]:
+    """Fuzzy map a label to coordinates."""
+    best = fuzzy_label(label)
+    if not best:
+        print(f"⚠️ Unknown location name: '{label}'")
+        return None, None
+    return best, location_map[best]
+
+
+ 
+# File IO to talk with main loop
+ 
+
+async def send_move_goal(sim, robot_id, dest_label):
+    """Write a move goal to GOAL_FILE; 'auto' dispatch if robot_id is None."""
+    label, coords = coords_for_label(dest_label)
+    if not coords:
+        print("🛑 Invalid location. Try again.")
+        return
+
+    if robot_id:
+        robot_id = robot_id.replace("Robot", "Rob")  # sanitize
+
+    payload = {(robot_id or "auto"): coords}  # main.py handles 'auto' by nearest idle
+    print(f"🚀 Move: {robot_id or 'auto'} -> {label} @ {coords}")
+    with open(GOAL_FILE, "w") as f:
+        json.dump(payload, f)
+
+
+def write_cmd(obj: dict) -> None:
+    """Overwrite any previous pending command."""
+    with open(CMD_FILE, "w") as f:
+        json.dump(obj, f)
+
+
+def try_read_reply():
+    """Read and delete the shared reply file; return its JSON or None."""
+    if not os.path.exists(REPLY_FILE):
+        return None
+    try:
+        with open(REPLY_FILE, "r") as f:
+            data = json.load(f)
+        # best-effort cleanup
+        try:
+            os.remove(REPLY_FILE)
+        except Exception:
+            pass
+        return data
+    except Exception as e:
+        print(f"⚠️ Failed to read reply: {e}")
+        return None
+
+def extract_robot_id_from_text(text: str) -> str | None:
+    """
+    Heuristics to pull a robot id from free text: 'rob0', 'rob 0', 'robot0', 'robot 2', case-insensitive.
+    Returns canonical 'Rob0' / 'Rob1' / 'Rob2' or None.
+    """
+    t = text.lower().replace("-", " ")
+    for i in range(3):
+        patterns = [f"rob{i}", f"rob {i}", f"robot{i}", f"robot {i}"]
+        if any(p in t for p in patterns):
+            return f"Rob{i}"
+    return None
+
+ 
+# Main async loop
+ 
+
+async def main_loop(sim):
+    """Listen for voice commands, parse with GPT, and write goals/commands."""
+    print("🤖 LLM Command Listener is active. Press Ctrl+C to stop.")
+    while True:
+        try:
+            text = listen()
+            if not text:
+                continue
+            rid_hint = extract_robot_id_from_text(text)  # may be None
+            t = text.lower()            
+            if any(kw in t for kw in ["continue", "keep going", "proceed", "handle it", "resume"]):
+                write_cmd({"type": "obstacle_action", "robot_id": rid_hint, "action": "continue"})
+                speak("Continuing with obstacle handling.")
+                time.sleep(0.3)
+                continue
+
+            if any(kw in t for kw in ["wait", "hold on", "pause here"]):
+                write_cmd({"type": "obstacle_action", "robot_id": rid_hint, "action": "wait"})
+                speak("Waiting for the path to clear.")
+                time.sleep(0.3)
+                continue
+
+            if any(kw in t for kw in ["stop", "abort", "cancel"]):
+                target = rid_hint or None
+                if target:
+                    write_cmd({"type": "stop", "robot_id": target})
+                    speak(f"Stopping {target}.")
+                else:
+                    # no robot specified -> stop is ambiguous; default to obstacle-action stop for the paused one
+                    write_cmd({"type": "obstacle_action", "robot_id": None, "action": "stop"})
+                    speak("Stopping.")
+                time.sleep(0.3)
+                continue
+
+            if any(kw in t for kw in ["go home", "go back home", "return to base", "return home", "back to start"]):
+                target = rid_hint or None
+                if target:
+                    write_cmd({"type": "go_home", "robot_id": target})
+                    speak(f"Sending {target} home.")
+                else:
+                    # if no robot, default to 'auto' home for the currently paused robot via obstacle_action
+                    write_cmd({"type": "obstacle_action", "robot_id": None, "action": "go_home"})
+                    speak("Going home.")
+                time.sleep(0.3)
+                continue
+            parsed = parse_command_with_gpt(text)
+            intent = (parsed or {}).get("intent")
+
+            if intent == "move":
+                await send_move_goal(sim, parsed.get("robot_id"), parsed.get("destination"))
+
+            elif intent == "status":
+                write_cmd({"type": "status", "robot_id": parsed.get("robot_id")})
+                await asyncio.sleep(0.2)
+                reply = try_read_reply()
+                print("📣 Status:", reply or "(no reply)")
+
+            elif intent == "stop":
+                write_cmd({"type": "stop", "robot_id": parsed.get("robot_id")})
+                print(f"🛑 Stop sent to {parsed.get('robot_id')}")
+
+            elif intent == "go_home":
+                write_cmd({"type": "go_home", "robot_id": parsed.get("robot_id")})
+                print(f"🏠 Go-home sent to {parsed.get('robot_id')}")
+
+            elif intent == "position":
+                write_cmd({"type": "position", "robot_id": parsed.get("robot_id")})
+                await asyncio.sleep(0.2)
+                reply = try_read_reply()
+                print("📍 Position:", reply or "(no reply)")
+
+            elif intent == "nearest_to_location":
+                label = parsed.get("location_label")
+                best = fuzzy_label(label)
+                if not best:
+                    print(f"⚠️ Unknown location: '{label}'")
+                else:
+                    write_cmd({"type": "nearest_to_location", "location_label": best})
+                    await asyncio.sleep(0.2)
+                    reply = try_read_reply()
+                    print("🤖 Nearest robot:", reply or "(no reply)")
+
+            elif intent == "obstacle_action":
+                action = (parsed.get("action") or "").lower()
+                rid = parsed.get("robot_id")
+                if rid:
+                    rid = rid.replace("Robot", "Rob")
+
+                if action in ("wait", "continue"):
+                    # obstacle_action is ONLY for the executor to read
+                    write_cmd({
+                        "type": "obstacle_action",
+                        "robot_id": rid,   # None → target the paused robot
+                        "action": action,
+                    })
+                    speak("Waiting for the path to clear." if action == "wait"
+                        else "Continuing with obstacle handling.")
+                    time.sleep(0.3)
+                    continue
+
+                if action in ("go_home", "stop"):
+                    # send a *direct* command that main.py understands
+                    if rid is None:
+                        # If user didn't name a robot, try to infer from speech like "rob 0"
+                        rid = extract_robot_id_from_text(text)
+                    write_cmd({"type": "go_home" if action == "go_home" else "stop",
+                            "robot_id": rid})
+                    speak("Going home." if action == "go_home" else "Stopping.")
+                    time.sleep(0.3)
+                    continue
+
+                if action == "set_goal":
+                    dest = parsed.get("destination")
+                    label, coords = coords_for_label(dest)
+                    if coords:
+                        payload = {(rid or "auto"): coords}
+                        with open(GOAL_FILE, "w") as f:
+                            json.dump(payload, f)
+                        speak(f"Setting new goal {label}.")
+                    else:
+                        speak("Unknown destination.")
+                    time.sleep(0.3)
+                    continue
+
+
+        except KeyboardInterrupt:
+            print("\n👋 Stopping LLM listener.")
+            break
+
+
+ 
+# Entrypoint
+ 
+
+if __name__ == "__main__":
+    from sim_app.sim_client import get_sim
+
+    async def start():
+        client, sim = await get_sim()
+        await main_loop(sim)
+
+    asyncio.run(start())
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/main.py
+import asyncio
+import json
+import math
+import os
+import signal
+import sys
+
+from sim_app.sim_client import get_sim
+from sim_app import shared
+from sim_app.check_nearest_robot import excute
+from sim_app.robot_controller import OmniRobotController
+from sim_app.path_viz import live_plotter
+
+ROBOT_IDS = ["Rob0", "Rob1", "Rob2"]
+ID_TO_MODEL = {"Rob0": "Omnirob0", "Rob1": "Omnirob1", "Rob2": "Omnirob2"}
+
+GOAL_FILE = "shared_goal.json"
+CMD_FILE = "shared_cmd.json"
+REPLY_FILE = "shared_reply.json"
+
+LOCATION_MAP = {
+    "Meetings Table": (-1.500, -7.000),
+    "Office Table": (-2.000, 2.000),
+    "Cupboard A": (6.800, 1.000),
+    "Cupboard B": (3.800, 1.000),
+    "Cupboard C": (3.800, -3.000),
+    "Cupboard D": (6.800, -3.000),
+    "Meetings Rack": (-4.500, -4.000),
+    "Office Rack": (-4.500, 0.000),
+    "Rack A": (8.000, -5.000),
+    "Rack B": (5.000, -5.000),
+    "Rack C": (8.000, -9.000),
+    "Rack D": (5.000, -9.000),
+    "Rack 1": (3.000, -2.000),
+    "Rack 2": (3.000, -6.000),
+    "Rack 3": (3.000, -10.000),
+    "test": (7.000, -0.700),
+}
+
+
+shutdown_event = asyncio.Event()
+
+async def init_all_controllers():
+    ctrls, conns = {}, {}
+    for rid, model in ID_TO_MODEL.items():
+        client, sim = await get_sim()
+        ctrl = OmniRobotController()
+        await ctrl.init_handles(sim, robot_name=model)
+        pos = await ctrl.get_position()
+        if shared.robot_start_positions[rid] == (0.0, 0.0) or shared.robot_start_positions[rid] is None:
+            shared.robot_start_positions[rid] = (pos[0], pos[1])
+        shared.robot_positions[rid] = (pos[0], pos[1])
+        ctrls[rid] = ctrl
+        conns[rid] = (client, sim)
+    return ctrls, conns
+
+async def refresh_all_robot_states(ctrls):
+    for rid, ctrl in ctrls.items():
+        try:
+            pos = await ctrl.get_position()
+            ori = await ctrl.get_orientation()
+            shared.robot_positions[rid] = (pos[0], pos[1])
+            shared.robot_orientation[rid] = ori
+        except Exception as e:
+            print(f"⚠️ Failed refresh for {rid}: {e}")
+
+def try_read_json(path):
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        return data
+    except Exception as e:
+        print(f"⚠️ Failed to read {path}: {e}")
+        return None
+
+async def write_reply(obj):
+    with open(REPLY_FILE, "w") as f:
+        json.dump(obj, f)
+
+async def handle_goal_file(conns, active_tasks):
+    data = try_read_json(GOAL_FILE)
+    if not data:
+        return
+    (key, goal) = list(data.items())[0]
+    if key == "auto":
+        candidates = []
+        for rid in ROBOT_IDS:
+            if shared.robot_status.get(rid) not in (None, "idle"):
+                continue
+            rx, ry = shared.robot_positions.get(rid, (0.0, 0.0))
+            d = math.hypot(goal[0] - rx, goal[1] - ry)
+            candidates.append((d, rid))
+        if not candidates:
+            print("⛔ No idle robots available for auto-dispatch.")
+            return
+        _, robot_name = min(candidates)
+    else:
+        robot_name = key
+
+    shared.robot_goal[robot_name] = tuple(goal)
+    shared.robot_status[robot_name] = "busy"
+    print(f"✅ Goal set for {robot_name}: {goal}")
+
+    if robot_name not in active_tasks:
+        start_pos = shared.robot_positions.get(robot_name, (0.0, 0.0))
+        start_ori = shared.robot_orientation.get(robot_name, (0.0, 0.0, 0.0))
+        _client, sim_r = conns[robot_name]
+        active_tasks[robot_name] = asyncio.create_task(
+            excute(sim_r, start_pos, start_ori, robot_name, goal)
+        )
+
+async def handle_cmd_file(conns, controllers, active_tasks):
+    cmd = try_read_json(CMD_FILE)
+    if not cmd:
+        return
+
+    ctype = cmd.get("type")
+    rid = cmd.get("robot_id")
+
+    if ctype == "status":
+        if rid:
+            out = {rid: {"status": shared.robot_status.get(rid),
+                         "goal": shared.robot_goal.get(rid)}}
+        else:
+            out = {r: {"status": shared.robot_status.get(r),
+                       "goal": shared.robot_goal.get(r)} for r in ROBOT_IDS}
+        await write_reply(out)
+
+    elif ctype == "position":
+        if rid:
+            out = {rid: {"position": shared.robot_positions.get(rid, (0.0, 0.0))}}
+        else:
+            out = {r: {"position": shared.robot_positions.get(r, (0.0, 0.0))} for r in ROBOT_IDS}
+        await write_reply(out)
+
+    elif ctype == "stop" and rid in ROBOT_IDS:
+        shared.robot_abort[rid] = True
+        await write_reply({rid: "stopping"})
+
+    elif ctype == "stop_all":
+        for r in ROBOT_IDS:
+            shared.robot_abort[r] = True
+        shutdown_event.set()
+        await write_reply({"status": "stopping_all"})
+
+    elif ctype == "go_home" and rid in ROBOT_IDS:
+        home = shared.robot_start_positions.get(rid) or shared.robot_positions.get(rid)
+        shared.robot_abort[rid] = True
+        shared.pending_home[rid] = tuple(home)
+        await write_reply({rid: {"queued_home_to": home}})
+
+    elif ctype == "nearest_to_location":
+        label = cmd.get("location_label")
+        if label not in LOCATION_MAP:
+            await write_reply({"error": f"unknown location '{label}'"})
+            return
+        lx, ly = LOCATION_MAP[label]
+        best = None
+        for r in ROBOT_IDS:
+            px, py = shared.robot_positions.get(r, (0.0, 0.0))
+            d = math.hypot(lx - px, ly - py)
+            if (best is None) or (d < best[0]):
+                best = (d, r)
+        await write_reply({"label": label, "robot": best[1], "distance": best[0]})
+
+async def run():
+    
+    try:
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGINT, shutdown_event.set)
+    except (NotImplementedError, RuntimeError):
+        pass
+
+    if os.path.exists(REPLY_FILE):
+        try:
+            os.remove(REPLY_FILE)
+        except Exception:
+            pass
+
+    shared.load_map()
+
+    controllers, conns = await init_all_controllers()
+
+    any_sim = next(iter(conns.values()))[1]
+    await any_sim.startSimulation()
+    print("✅ Connected & simulation started")
+
+    
+    live_tasks = [asyncio.create_task(live_plotter(rid, period_s=0.5)) for rid in ROBOT_IDS]
+
+    active_tasks = {}
+    try:
+        while not shutdown_event.is_set():
+            await refresh_all_robot_states(controllers)
+            await handle_goal_file(conns, active_tasks)
+            await handle_cmd_file(conns, controllers, active_tasks)
+
+            # reap finished robot tasks
+            for rid, t in list(active_tasks.items()):
+                if t.done():
+                    try:
+                        _ = t.result()
+                    except Exception:
+                        pass
+                    shared.robot_status[rid] = "idle"
+                    shared.robot_goal[rid] = None
+                    del active_tasks[rid]
+
+            # queue go_home 
+            for rid in ROBOT_IDS:
+                home = shared.pending_home.get(rid)
+                if home and rid not in active_tasks and shared.robot_status.get(rid) == "idle":
+                    shared.pending_home[rid] = None
+                    shared.robot_goal[rid] = tuple(home)
+                    shared.robot_status[rid] = "busy"
+                    start_pos = shared.robot_positions.get(rid, (0.0, 0.0))
+                    start_ori = shared.robot_orientation.get(rid, (0.0, 0.0, 0.0))
+                    _client, sim_r = conns[rid]
+                    active_tasks[rid] = asyncio.create_task(
+                        excute(sim_r, start_pos, start_ori, rid, home)
+                    )
+
+            await asyncio.sleep(0.05)
+
+    except KeyboardInterrupt:
+        
+        print("🛑 Ctrl+C — shutting down…")
+        shutdown_event.set()
+        for r in ROBOT_IDS:
+            shared.robot_abort[r] = True
+
+    finally:
+        # Cancel background tasks
+        for t in list(active_tasks.values()):
+            t.cancel()
+        await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+
+        for t in live_tasks:
+            t.cancel()
+        await asyncio.gather(*live_tasks, return_exceptions=True)
+
+        # Stop sim promptly
+        try:
+            await asyncio.wait_for(any_sim.stopSimulation(), timeout=2.0)
+        except Exception:
+            pass
+
+        
+        try:
+            if not shared.FREEZE_MAP:
+                shared.save_map()
+                print(f"💾 Map saved to: {shared.MAP_FILE}")
+        except Exception as e:
+            print(f"⚠️ Failed to save map on exit: {e}")
+
+        # Close clients quickly
+        for client, _ in conns.values():
+            try:
+                await asyncio.wait_for(client.__aexit__(None, None, None), timeout=1.5)
+            except Exception:
+                pass
+
+if __name__ == "__main__":
+    
+    if sys.platform == "win32" and sys.version_info >= (3, 8):
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        # If Ctrl+C happens before loop starts, still exit cleanly
+        raise SystemExit(130)
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/map_builder.py
+"""
+Map building utilities:
+- Stamp latest sensor hits into the global occupancy grid.
+- Inflate occupancy into a costmap (square neighborhood, original behavior).
+- Provide a planning-view costmap without mutating globals.
+"""
+
+import numpy as np
+import sim_app.shared as shared  
+
+
+ 
+# Helpers
+ 
+
+def _center_indices(arr: np.ndarray) -> tuple[int, int]:
+    """Return (cx, cy) indices of the array center."""
+    return arr.shape[1] // 2, arr.shape[0] // 2
+
+
+def _world_to_grid(x: float, y: float, grid: np.ndarray, res: float) -> tuple[int, int]:
+    """Convert world (meters) → grid indices for the given grid and resolution."""
+    cx, cy = _center_indices(grid)
+    gx = int(round(cx + x / res))
+    gy = int(round(cy + y / res))
+    return gx, gy
+
+
+def _stamp_hit(grid: np.ndarray, wx: float, wy: float, res: float) -> None:
+    """Mark cell as occupied (1) if (wx, wy) falls inside the grid."""
+    gx, gy = _world_to_grid(wx, wy, grid, res)
+    if 0 <= gx < grid.shape[1] and 0 <= gy < grid.shape[0]:
+        grid[gy, gx] = 1
+
+
+def _inflate(binary_occ: np.ndarray, radius_m: float, res: float) -> np.ndarray:
+    """
+    Simple square-neighborhood inflation (keeps your original behavior).
+
+    Args:
+        binary_occ: uint8 occupancy (0/1).
+        radius_m: inflation radius in meters.
+        res: meters per cell.
+
+    Returns:
+        float32 costmap where inflated cells are 1.0, free are 0.0.
+    """
+    if radius_m <= 0:
+        return binary_occ.astype(np.float32)
+
+    k = max(1, int(round(radius_m / res)))
+    H, W = binary_occ.shape
+    out = np.zeros_like(binary_occ, dtype=np.uint8)
+
+    for y in range(H):
+        y0 = max(0, y - k)
+        y1 = min(H, y + k + 1)
+        row = out[y]
+        for x in range(W):
+            x0 = max(0, x - k)
+            x1 = min(W, x + k + 1)
+            if binary_occ[y0:y1, x0:x1].any():
+                row[x] = 1
+
+    return out.astype(np.float32)
+
+
+ 
+# Mapping 
+ 
+
+def update_memory_with_latest(robot_name: str) -> None:
+    """
+    Stamp all latest points for this robot into the CURRENT global occupancy.
+    Respects shared.FREEZE_MAP (no-op if True).
+    """
+    if getattr(shared, "FREEZE_MAP", False):
+        return
+
+    rx, ry = shared.robot_positions.get(robot_name, (0.0, 0.0))
+    for sig in (f"{robot_name}_S300_combined_data", f"{robot_name}_S3001_combined_data"):
+        for (lx, ly, _lz, _dist) in shared.latest_data.get(sig, []):
+            wx, wy = rx + lx, ry + ly
+            _stamp_hit(shared.global_occupancy, wx, wy, shared.MAP_RESOLUTION)
+
+
+def rebuild_costmap(inflation_radius_m: float = shared.INFLATION_RADIUS_M) -> None:
+    """
+    Rebuild the global costmap by inflating occupancy.
+    Thickness is controlled by inflation_radius_m (meters).
+    """
+    if inflation_radius_m is None:
+        inflation_radius_m = getattr(shared, "COST_INFLATION_RADIUS_M", 0.10)
+
+    cm = _inflate(shared.global_occupancy, inflation_radius_m, shared.MAP_RESOLUTION)
+    shared.global_costmap[:] = cm
+    shared.maybe_autosave(every_n_updates=25)
+ 
+
+def get_planning_costmap(inflation_radius_m: float) -> np.ndarray:
+    """
+    Returns a *copy* of the current costmap built with the given inflation.
+    Does NOT clear robot footprints; does NOT mutate the globals.
+    """
+    occ = shared.global_occupancy.astype(np.uint8, copy=True)
+    return _inflate(occ, inflation_radius_m, shared.MAP_RESOLUTION)
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/obstacle_awareness.py
+"""
+Obstacle awareness utilities.
+
+- Filters raw sensor hits into 8 directions (left/right/front/back + diagonals).
+- Ignores static obstacles listed in occupied_grids.txt.
+- Detects nearby robots and reports the nearest blocking robot + sector.
+- Exposes:
+    * check_sensors_for_obstacle(dx, dy, robot_name)
+    * is_path_clear(direction, robot_name)
+"""
+
+import math
+import os
+
+import sim_app.shared as shared
+from sim_app.astar_env import meters_to_grid
+
+
+ 
+# Config
+ 
+
+THRESHOLD_M = 1.2  # max range to consider "blocking"
+DIAG_RATIO = 1.2      # dominance ratio to prefer cardinal over diagonal
+
+# Candidate file locations
+OCCUPIED_FILE_CANDIDATES = [
+    os.path.join(os.path.dirname(__file__), "occupied_grids.txt"),
+    "/mnt/data/occupied_grids.txt",
+]
+
+
+ 
+# File-backed occupied grid helpers
+ 
+
+def _load_occupied_grids(paths=OCCUPIED_FILE_CANDIDATES):
+    """Load occupied (blocked) grid cells from text files as (gx, gy) tuples."""
+    occ = set()
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        with open(path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line[0] != "(" or "," not in line:
+                    continue
+                try:
+                    gx, gy = line.strip("()").split(",")
+                    occ.add((int(gx), int(gy)))
+                except Exception:
+                    pass
+        if occ:
+            print(f"✅ loaded {len(occ)} occupied cells from: {path}")
+            break
+    if not occ:
+        print("⚠️ no occupied_grids.txt found; every obstacle will be considered.")
+    return occ
+
+
+_OCCUPIED_CELLS = _load_occupied_grids()
+
+
+def _obstacle_in_occupied_file(px: float, py: float) -> bool:
+    """Return True if world (px, py) maps to a grid present in occupied_grids.txt."""
+    g = shared.global_occupancy
+    res = shared.MAP_RESOLUTION
+    gx, gy = meters_to_grid(px, py, g, res)
+    return (gx, gy) in _OCCUPIED_CELLS
+
+
+ 
+# Sensor iteration & classification
+ 
+
+def _iter_points(robot_name):
+    """Iterate latest fused sensor points for this robot."""
+    for sig in (f"{robot_name}_S300_combined_data", f"{robot_name}_S3001_combined_data"):
+        for p in shared.latest_data.get(sig, []):
+            yield p
+
+
+def _direction8_of_point(p):
+    """
+    Classify a laser point (robot frame: +x=left, -x=right, +y=back, -y=front)
+    into: left/right/front/back/front-left/front-right/back-left/back-right
+    or return None if out of range.
+    """
+    x, y, *_rest = p
+    dist = _rest[1] if len(_rest) >= 2 else math.hypot(x, y)
+    if dist is None or dist >= THRESHOLD_M:
+        return None
+
+    ax, ay = abs(x), abs(y)
+
+    # Strongly horizontal?
+    if ax >= DIAG_RATIO * ay:
+        return "left" if x > 0 else "right"
+
+    # Strongly vertical?
+    if ay >= DIAG_RATIO * ax:
+        return "back" if y > 0 else "front"
+
+    # Otherwise diagonal (use signs)
+    if y < 0:  # front
+        return "front-left" if x > 0 else "front-right"
+    else:      # back
+        return "back-left" if x > 0 else "back-right"
+
+
+def is_obstacle_robot(px, py, active_robot, threshold=1.0):
+    """Return robot name if (px, py) is within `threshold` of another robot; else None."""
+    for robot_name, (rx, ry) in shared.robot_positions.items():
+        if robot_name == active_robot:
+            continue
+        if math.hypot(px - rx, py - ry) <= threshold:
+            return robot_name
+    return None
+
+
+ 
+# Status helpers
+ 
+
+def _status_blocks_dir(statuses, direction: str) -> bool:
+    """Map a status-tuple to a boolean: is that `direction` blocked?"""
+    x_status, y_status, frdiag_status, brdiag_status = statuses
+    if direction in ("left", "right"):
+        return x_status == direction
+    if direction in ("front", "back"):
+        return y_status == direction
+    if direction in ("front-left", "front-right"):
+        return frdiag_status == direction
+    if direction in ("back-left", "back-right"):
+        return brdiag_status == direction
+    return False
+
+
+def is_path_clear(direction, robot_name):
+    """
+    Check if a particular `direction` is clear for `robot_name`.
+    Uses the same filtered view as check_sensors_for_obstacle() so
+    occupied_grids.txt is respected here too.
+    """
+    if direction == "Free":
+        return True
+
+    statuses, (robot_hit, robot_dir) = check_sensors_for_obstacle(0.0, 0.0, robot_name)
+
+    
+    if robot_hit and robot_dir == direction:
+        return False
+
+    # Otherwise rely on the filtered statuses 
+    return not _status_blocks_dir(statuses, direction)
+
+
+ 
+# Public API
+ 
+
+def check_sensors_for_obstacle(dx, dy, robot_name):
+    """
+    Aggregate sensor hits into 8 directions and filter using occupied_grids.txt.
+
+    Returns:
+        ( [x_status, y_status, frdiag_status, brdiag_status],
+          [robot_name_or_None, robot_dir_or_None] )
+
+    Where:
+        x_status        ∈ {"left", "right", "Free"}
+        y_status        ∈ {"back", "front", "Free"}
+        frdiag_status   ∈ {"front-left", "front-right", "Free"}
+        brdiag_status   ∈ {"back-left", "back-right", "Free"}
+
+        robot_dir_or_None can be any of the 8 directions if a robot is seen nearby.
+    """
+    # Track obstacles seen in each of the 8 directions
+    seen = {
+        "left": False, "right": False, "front": False, "back": False,
+        "front-left": False, "front-right": False, "back-left": False, "back-right": False,
+    }
+
+    # Track the nearest robot (if any) and its direction
+    robot_name_hit, robot_dir_hit, robot_min_d = None, None, float("inf")
+
+    for pt in _iter_points(robot_name):
+        d8 = _direction8_of_point(pt)
+        if not d8:
+            continue
+
+        # world point for this hit
+        rx, ry = shared.robot_positions.get(robot_name, (0.0, 0.0))
+        px, py = rx + pt[0], ry + pt[1]
+
+        # 1) robot check
+        other_robot = is_obstacle_robot(px, py, robot_name)
+        if other_robot:
+            d = math.hypot(pt[0], pt[1])
+            if d < robot_min_d:
+                robot_min_d = d
+                robot_name_hit = other_robot
+                robot_dir_hit = d8
+            
+            seen[d8] = True
+            continue
+
+        # 2) static-ignore check from occupied_grids.txt
+        if _obstacle_in_occupied_file(px, py):
+            
+            continue
+
+        # 3) finally mark as seen only if not ignored
+        seen[d8] = True
+
+    # Compose the 4-tuple (as list) for the first element
+    x_status = "left" if (seen["left"] and dx >= 0) else (("right" if seen["right"] and dx <= 0 else "Free"))
+    y_status = "back" if (seen["back"] and dy >= 0) else ("front" if (seen["front"] and dy <= 0) else "Free")
+    frdiag_status = "front-left" if (seen["front-left"] and dx >= 0 and dy <= 0) else ("front-right" if (seen["front-right"] and dx <= 0 and dy < 0) else "Free")
+    brdiag_status = "back-left" if (seen["back-left"] and dx >= 0 and dy >= 0) else ("back-right" if (seen["back-right"] and dx <= 0 and dy >= 0) else "Free")
+
+    return [x_status, y_status, frdiag_status, brdiag_status], [robot_name_hit, robot_dir_hit]
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app.path_executor.py
+from datetime import time
+from time import time 
+import asyncio
+import json
+import math
+import os
+
+import numpy as np
+
+from sim_app import shared
+from sim_app.astar_env import meters_to_grid
+from sim_app.map_builder import rebuild_costmap, update_memory_with_latest
+from sim_app.obstacle_awareness import check_sensors_for_obstacle, is_path_clear
+from sim_app.robot_controller import OmniRobotController
+from sim_app.robot_motion import RobotMotion
+from sim_app.robots_awareness import (
+    request_robot_to_clear,
+    return_parked_robot_after_active_done,
+)
+from sim_app.sensor_fetch import fetch_sensor_data
+
+
+ 
+# Config / constants
+ 
+
+goal_error_threshold = 0.1
+speed = 100 * math.pi / 180
+MAP_RES = shared.MAP_RESOLUTION
+
+CMD_FILE = "shared_cmd.json"     # same as LLM.py
+GOAL_FILE = "shared_goal.json"   # LLM may set a new goal here
+
+
+ 
+# Helpers
+ 
+
+def world_to_body(vx_w, vy_w, yaw):
+    """Transform world-frame velocity (vx_w, vy_w) to body frame (vx_b, vy_b)."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    vx_b = c * vx_w + s * vy_w
+    vy_b = -s * vx_w + c * vy_w
+    return vx_b, vy_b
+MAP_RES = shared.MAP_RESOLUTION
+
+
+ 
+# Path executor
+ 
+
+class PathExecutor:
+    def __init__(self, sim, robot_name, wheels, robot_handle, plan_grid):
+        self.sim = sim
+        self.wheels = wheels
+        self.robot = robot_name
+        self.ID = robot_handle
+        # keep the exact grid used for planning (robots cleared)
+        self.plan_grid = plan_grid
+
+    async def get_position(self):
+        pos = await self.sim.getObjectPosition(self.ID, -1)
+        return pos[:2]
+
+    async def get_orientation(self):
+        ori = await self.sim.getObjectOrientation(self.ID, -1)
+        return ori[:3]
+
+    async def reset_orientation(self):
+        
+        await self.sim.setObjectOrientation(
+            self.ID,
+            -1,
+            [4.235164738711706e-22, 3.394632958307861e-05, -1.4349296282953856e-42],
+        )
+
+    async def follow_path(self, path):
+        shared.planned_path = path
+        for waypoint in path[2:]:
+            await self.reset_orientation()
+            while True:
+                result = await self.move_to_goal(waypoint)
+                if result is not None:
+                    if result == "MOVING":
+                        break
+                    elif result in ["replanned", "FAILED"]:
+                        return result
+                await asyncio.sleep(0.01)
+
+        await return_parked_robot_after_active_done(self.sim, self.robot)
+        return "DONE"
+
+    async def move_to_goal(self, waypoint):
+        Robot = self.robot
+        motion = RobotMotion(self.sim, self.wheels)
+
+        # abort path?
+        if shared.robot_abort.get(Robot):
+            shared.robot_abort[Robot] = False
+            await motion.stop()
+            return "FAILED"
+
+        await self.reset_orientation()
+        current = await self.get_position()
+        shared.robot_positions[Robot] = tuple(current)
+        shared.executed_path_by_robot[Robot].append(tuple(current))
+        shared.latest_astar_path_by_robot[Robot].append(tuple(waypoint))
+        dx = waypoint[0] - current[0]
+        dy = waypoint[1] - current[1]
+        goal_coords = shared.robot_goal[Robot]
+        coordinates_for_goal = (goal_coords[0] - current[0], goal_coords[1] - current[1])
+
+        dx = 0 if abs(dx) < goal_error_threshold else dx
+        dy = 0 if abs(dy) < goal_error_threshold else dy
+
+        # sensor + optional map refresh
+        await fetch_sensor_data(self.sim, f"{Robot}_S300_combined_data")
+        await fetch_sensor_data(self.sim, f"{Robot}_S3001_combined_data")
+        shared.robot_orientation[Robot] = await self.get_orientation()
+        shared.robot_positions[Robot] = await self.get_position()
+
+        if not shared.FREEZE_MAP:
+            update_memory_with_latest(Robot)
+            rebuild_costmap(inflation_radius_m=shared.INFLATION_RADIUS_M)
+            shared.maybe_autosave(every_n_updates=25)
+
+        grid_now = getattr(shared, "costmap", None) 
+        if grid_now is None:
+            grid_now = shared.global_occupancy  # fallback to raw occupancy
+        self.plan_grid = grid_now
+
+        # still block if the target cell itself is hard-blocked in the planning grid
+        way_g = meters_to_grid(waypoint[0], waypoint[1], self.plan_grid, MAP_RES)
+        wy = min(max(way_g[1], 0), self.plan_grid.shape[0] - 1)
+        wx = min(max(way_g[0], 0), self.plan_grid.shape[1] - 1)
+        # treat any non-free (>0) as blocked if you're using an inflated costmap
+        if float(self.plan_grid[wy, wx]) >= 0.99:
+            return "replanned"
+
+        # reached waypoint?
+        align_tol = 0.10
+        if abs(dx) < goal_error_threshold and abs(dy) < goal_error_threshold:
+            await motion.stop()
+            return "MOVING"
+
+        # --- compute intended motion BEFORE obstacle check ---
+        move = (
+            "Diagonal"
+            if (abs(dx) > align_tol and abs(dy) > align_tol)
+            else ("Horizontal" if abs(dx) >= abs(dy) else "Vertical")
+        )
+        
+
+        # --- read obstacles ONCE ---
+        dirs, robot_info = check_sensors_for_obstacle(dx, dy, Robot)
+        x_dir, y_dir, frdiag, brdiag = dirs
+        robot_name_hit, robot_dir_hit = robot_info
+        print(f"dirs={dirs}, robot={robot_info}")
+
+        # --- ROBOT obstacle branch ---
+        if robot_name_hit:
+            blocker = robot_name_hit
+
+            if robot_dir_hit in ["left", "right", "front-left", "back-left", "front-right", "back-right"]:
+                # For left/right or diagonal including left/right, clear X
+                block_direction = ("left" if (dx > 0 or "left" in robot_dir_hit) else "right")
+                await motion.stop()
+                print(f"Requesting {blocker} to clear path (X-axis, {block_direction})")
+                parked = await request_robot_to_clear(
+                    self.sim, (goal_coords[0], goal_coords[1]), Robot, blocker, block_direction
+                )
+                if parked:
+                    return None
+                await motion.stop()
+                return "replanned"
+
+            if robot_dir_hit in ["front", "back"]:
+                block_direction = ("front" if (dy < 0 or robot_dir_hit == "front") else "back")
+                await motion.stop()
+                print(f"Requesting {blocker} to clear path (Y-axis, {block_direction})")
+                parked = await request_robot_to_clear(
+                    self.sim, (goal_coords[0], goal_coords[1]), Robot, blocker, block_direction
+                )
+                if parked:
+                    return None
+                await motion.stop()
+                return "replanned"
+
+        # --- NON-robot obstacles: PAUSE and ask LLM/user ---
+        non_robot_blocked = (
+            (x_dir != "Free" and abs(dx) > 0)
+            or (y_dir != "Free" and abs(dy) > 0)
+            or ((frdiag != "Free" or brdiag != "Free") and (abs(dx) > 0 and abs(dy) > 0))
+        )
+        if non_robot_blocked:
+            await motion.stop()
+            blocked_dir = x_dir if x_dir != "Free" else (y_dir if y_dir != "Free" else (frdiag if frdiag != "Free" else brdiag))
+            decision = await self._await_llm_decision(Robot, blocked_dir)
+
+            if decision == "FAILED":
+                await motion.stop()
+                return "FAILED"
+
+            if decision == "REPLAN":
+                await motion.stop()
+                return "replanned"
+
+            if decision in ("CLEARED_AUTO", "CONTINUE"):
+                # resume automatic obstacle handler if still blocked
+                dirs2, _ = check_sensors_for_obstacle(dx, dy, Robot)
+                x2, y2, fr2, br2 = dirs2
+
+                if (x2 != "Free" and abs(dx) > 0) or (y2 != "Free" and abs(dy) > 0):
+                    block = x2 if x2 != "Free" else y2
+                    handle = await self.handle_obstacle(Robot, block, dx, dy)
+                    if handle in ("replanned", "FAILED"):
+                        return handle
+                    if handle == "CLEARED":
+                        return "replanned"
+
+                diag2 = fr2 if fr2 != "Free" else (br2 if br2 != "Free" else "Free")
+                if diag2 != "Free" and (abs(dx) > 0 and abs(dy) > 0):
+                    handle = await self.handle_obstacle(Robot, diag2, dx, dy)
+                    if handle in ("replanned", "FAILED"):
+                        return handle
+                    if handle == "CLEARED":
+                        return "replanned"
+                # if not blocked anymore, just fall through and continue moving
+
+        await self.reset_orientation()
+
+        # no obstacle: actually move
+        vx, vy = await motion.set_velocity(dx, dy, move)
+        
+
+    async def handle_obstacle(self, Robot, direction, dx, dy, safety_clear_time: float = 0.6):
+        current_pos = await self.get_position()
+        robot_goal = shared.robot_goal[Robot]
+
+        diag = None 
+
+        if direction in ["left", "right"]:
+            temp_goal = (current_pos[0], robot_goal[1])
+        elif direction in ["front", "back"]:
+            temp_goal = (robot_goal[0], current_pos[1])
+        elif direction in ["front-left", "front-right"]:
+            diag = "fd"
+            temp_goal = (robot_goal[0], current_pos[1])
+        elif direction in ["back-left", "back-right"]:
+            diag = "bd"
+            temp_goal = (robot_goal[0], current_pos[1])
+        else:
+            temp_goal = (robot_goal[0], current_pos[1])  # safe default
+
+        while True:
+            await self.reset_orientation()
+
+            # refresh pose each loop (so temp_goal uses fresh coords when we switch axes)
+            current_pos = await self.get_position()
+            
+            new_dirs, new_rob = check_sensors_for_obstacle(dx, dy, Robot)
+            robot_dir = new_rob[1] if new_rob else None
+
+            # cleared if the original 'direction' is not reported in dirs AND not as the robot_dir
+            if (direction not in new_dirs) and (robot_dir != direction):
+                #await asyncio.sleep(5)
+                return "CLEARED"
+
+            # for diagonal cases, if we see a left/right component then align on Y instead
+            if diag and ("right" in new_dirs or "left" in new_dirs):
+                temp_goal = (current_pos[0], robot_goal[1])
+
+            move = await self.move_to_goal(temp_goal)
+
+            # only exit the handler on hard outcomes; otherwise keep looping until 'CLEARED'
+            if move in ("replanned", "FAILED"):
+                return move
+
+            await asyncio.sleep(0.01)
+
+    async def _read_and_clear_cmd(self):
+        """Read shared_cmd.json once and clear it IFF it's an obstacle_action."""
+        try:
+            if not os.path.exists(CMD_FILE):
+                return None
+            with open(CMD_FILE, "r") as f:
+                data = json.load(f)
+           
+            # (stop/go_home/position/status/nearest...) for main.py to consume.
+            if data.get("type") == "obstacle_action":
+                try:
+                    os.remove(CMD_FILE)
+                except Exception:
+                    pass
+            return data
+        except Exception as e:
+            print(f"⚠️ failed to read {CMD_FILE}: {e}")
+            return None
+
+
+    async def _await_llm_decision(self, robot_name: str, blocked_dir: str):
+        """
+        Wait for user/LLM action on non-robot obstacle.
+        Valid actions:
+          wait      -> keep waiting while periodically checking if clear
+          continue  -> proceed with our automatic handler (detour)
+          stop      -> abort path ("FAILED")
+          go_home   -> request main to send a go_home; return "replanned"
+          set_goal  -> LLM will write shared_goal.json; return "replanned"
+        """
+        print(f"⏸️ {robot_name} paused due to non-robot obstacle ({blocked_dir}). Waiting for LLM…")
+        while True:
+            # 1) if it cleared by itself, just continue
+            dirs, robot_info = check_sensors_for_obstacle(0.0, 0.0, robot_name)
+            if not any(d == blocked_dir for d in dirs):
+                print("🟢 Obstacle cleared during wait.")
+                return "CLEARED_AUTO"
+
+            # 2) check for a command
+            cmd = await self._read_and_clear_cmd()
+            if cmd:
+                ctype = cmd.get("type")
+                target = cmd.get("robot_id")
+                if target and target != robot_name:
+                    # command for a different robot; ignore
+                    pass
+                else:
+                    if ctype == "obstacle_action":
+                        action = (cmd.get("action") or "").lower()
+                        target = cmd.get("robot_id")  # could be None
+                        print(f"📥 LLM action received: {action}")
+
+                        if action == "wait":
+                            pass  # keep waiting
+                        elif action == "continue":
+                            return "CONTINUE"
+                        elif action == "stop":
+                            # Let main.py see/act on the stop if needed
+                            return "FAILED"
+                        elif action == "go_home":
+                            # If no robot was named, assume it's *this* paused robot.
+                            gohome_rid = target or robot_name
+                            # Write a direct command for main.py
+                            with open(CMD_FILE, "w") as f:
+                                json.dump({"type": "go_home", "robot_id": gohome_rid}, f)
+                            return "REPLAN"
+                        elif action == "set_goal":
+                            return "REPLAN"
+
+
+                    # also accept legacy types from LLM.py for convenience
+                    if ctype in ("stop", "go_home"):
+                        return "FAILED" if ctype == "stop" else "REPLAN"
+
+            await asyncio.sleep(0.2)
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/robot_controller.py
+"""
+Lightweight controller for an omni robot in CoppeliaSim.
+Holds wheel handles and provides simple pose getters.
+"""
+
+
+class OmniRobotController:
+    """Holds the robot handle after `init_handles` and exposes no-arg getters."""
+
+    def __init__(self, sim=None):
+        self.initialized = False
+        self.sim = sim
+        self.robot = None
+        self.wheels = {}
+
+    async def init_handles(self, sim, robot_name):
+        """
+        Resolve and cache wheel joint handles and the robot handle.
+
+        Args:
+            sim: CoppeliaSim remote API object.
+            robot_name (str): Scene object name (e.g., "Omnirob0").
+        """
+        self.sim = sim
+        self.wheels = {
+            "fl": await sim.getObject(f"/{robot_name}/FLwheel_motor"),
+            "fr": await sim.getObject(f"/{robot_name}/FRwheel_motor"),
+            "rl": await sim.getObject(f"/{robot_name}/RLwheel_motor"),
+            "rr": await sim.getObject(f"/{robot_name}/RRwheel_motor"),
+        }
+        # numeric handle for the robot root
+        self.robot = await sim.getObject(f"/{robot_name}")
+
+        # Apply target force to all wheels
+        for j in self.wheels.values():
+            await sim.setJointTargetForce(j, 100)
+
+        self.initialized = True
+        print(f"🔧 {robot_name} controller initialized.")
+
+    async def get_position(self):
+        """Return (x, y) world position."""
+        pos = await self.sim.getObjectPosition(self.robot, -1)
+        return pos[:2]
+
+    async def get_orientation(self):
+        """Return (alpha, beta, gamma) world orientation (Euler)."""
+        ori = await self.sim.getObjectOrientation(self.robot, -1)
+        return ori
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/robot_motion.py
+"""
+Low-level wheel commands for the omni robot.
+
+Notes:
+- Uses fixed wheel-speed patterns (no magnitude scaling) to ensure
+  axis-aligned and diagonal motions match your original Lua-like behavior.
+- Coordinate convention (robot/body frame):
+    * "Horizontal"  → left/right movement (affects body +y)
+    * "Vertical"    → forward/back movement (affects body +x)
+    * "Diagonal"    → uses fixed patterns for the four diagonals
+"""
+
+import math
+
+WHEEL_RADIUS = 0.05
+
+
+class RobotMotion:
+    def __init__(self, sim, wheels):
+        self.sim = sim
+        self.wheels = wheels
+
+    async def stop(self):
+        for j in self.wheels.values():
+            await self.sim.setJointTargetVelocity(j, 0.0)
+
+    async def set_velocity(self, dx, dy, move):
+        """
+        Set wheel target velocities based on desired motion classification.
+
+        Args:
+            dx (float): Desired delta along robot X (left/right chooser).
+            dy (float): Desired delta along robot Y (front/back chooser).
+            move (str): One of {"Horizontal", "Vertical", "Diagonal"}.
+
+        Returns:
+            tuple[float, float] | None: (vx, vy) command summary for logging,
+            or None if `move` does not match any supported pattern.
+        """
+        v = 100 * math.pi / 180  # rad/s per wheel
+
+        def sgn(a):
+            return -1 if a < 0 else (1 if a > 0 else 0)
+
+        if move == "Horizontal":
+            s = sgn(dx)
+            # left/right (body +y) mapping (no magnitude scaling!)
+            await self.sim.setJointTargetVelocity(self.wheels["fl"], -s * v)
+            await self.sim.setJointTargetVelocity(self.wheels["fr"], -s * v)
+            await self.sim.setJointTargetVelocity(self.wheels["rr"],  s * v)
+            await self.sim.setJointTargetVelocity(self.wheels["rl"],  s * v)
+            return s * v, 0.0
+
+        elif move == "Vertical":
+            s = sgn(dy)
+            # forward/back (body +x) mapping (no magnitude scaling!)
+            await self.sim.setJointTargetVelocity(self.wheels["fl"], -s * v)
+            await self.sim.setJointTargetVelocity(self.wheels["fr"],  s * v)
+            await self.sim.setJointTargetVelocity(self.wheels["rr"],  s * v)
+            await self.sim.setJointTargetVelocity(self.wheels["rl"], -s * v)
+            return 0.0, s * v
+
+        elif move == "Diagonal":
+            # Use fixed patterns; do NOT multiply by |dx| or |dy|
+            if dx > 0 and dy > 0:      # back-left
+                await self.sim.setJointTargetVelocity(self.wheels["fl"], -2 * v)
+                await self.sim.setJointTargetVelocity(self.wheels["fr"],  0)
+                await self.sim.setJointTargetVelocity(self.wheels["rr"],  2 * v)
+                await self.sim.setJointTargetVelocity(self.wheels["rl"],  0)
+                return v,  v
+
+            elif dx > 0 and dy < 0:    # front-left
+                await self.sim.setJointTargetVelocity(self.wheels["fl"],  0)
+                await self.sim.setJointTargetVelocity(self.wheels["fr"], -2 * v)
+                await self.sim.setJointTargetVelocity(self.wheels["rr"],  0)
+                await self.sim.setJointTargetVelocity(self.wheels["rl"],  2 * v)
+                return v, -v
+
+            elif dx < 0 and dy > 0:    # back-right
+                await self.sim.setJointTargetVelocity(self.wheels["fl"],  0)
+                await self.sim.setJointTargetVelocity(self.wheels["fr"],  2 * v)
+                await self.sim.setJointTargetVelocity(self.wheels["rr"],  0)
+                await self.sim.setJointTargetVelocity(self.wheels["rl"], -2 * v)
+                return -v,  v
+
+            elif dx < 0 and dy < 0:    # front-right
+                await self.sim.setJointTargetVelocity(self.wheels["fl"],  2 * v)
+                await self.sim.setJointTargetVelocity(self.wheels["fr"],  0)
+                await self.sim.setJointTargetVelocity(self.wheels["rr"], -2 * v)
+                await self.sim.setJointTargetVelocity(self.wheels["rl"],  0)
+                return -v, -v
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/robots_awareness.py
+"""
+Robot awareness helpers:
+- Load and validate candidate free grid cells from a text file.
+- Choose temporary parking spots for blocking robots (diagonal-aware).
+- Request a robot to clear a path and return it home after the task.
+
+Notes:
+- Robot frame: +x = left, -x = right, +y = back, -y = front.
+"""
+
+import asyncio
+import math
+import os
+
+from sim_app import shared
+import sim_app.robot_motion as OmniRobotMotion
+from sim_app.robot_controller import OmniRobotController
+from sim_app.obstacle_awareness import (
+    is_path_clear,                 
+    check_sensors_for_obstacle,
+)
+from sim_app.sensor_fetch import fetch_sensor_data
+from sim_app.astar_env import meters_to_grid  # for grid check
+
+
+ 
+# Config / globals
+ 
+
+controller = OmniRobotController()
+
+# FREE GRIDS LOADING 
+FREE_GRIDS_CANDIDATES = [
+    os.path.join(os.path.dirname(__file__), "free_grids.txt"),
+    "/mnt/data/free_grids.txt",
+]
+
+
+ 
+# Free-grid loading & validation
+ 
+
+def _load_free_grids(paths=FREE_GRIDS_CANDIDATES) -> set[tuple[int, int]]:
+    """Load free grid cells from a text file into a set of (gx, gy)."""
+    free = set()
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        with open(path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line[0] != "(" or "," not in line:
+                    continue
+                try:
+                    gx, gy = line.strip("()").split(",")
+                    free.add((int(gx), int(gy)))
+                except Exception:
+                    pass
+        if free:
+            print(f"✅ loaded {len(free)} free cells from: {path}")
+            break
+    if not free:
+        print("⚠️ no free_grids.txt found; every candidate will be rejected.")
+    return free
+
+
+_FREE_GRIDS = _load_free_grids()
+
+
+def _candidate_is_in_free_file(xm: float, ym: float) -> bool:
+    """Convert meters → grid and check membership in the free_grids set."""
+    g = shared.global_occupancy
+    res = shared.MAP_RESOLUTION
+    gx, gy = meters_to_grid(xm, ym, g, res)
+    ok = (gx, gy) in _FREE_GRIDS
+    if not ok:
+        print(f"🚫 candidate ({xm:.3f}, {ym:.3f}) → grid ({gx},{gy}) NOT in free_grids.txt")
+    else:
+        print(f"✅ candidate ({xm:.3f}, {ym:.3f}) → grid ({gx},{gy}) is allowed by free_grids.txt")
+    return ok
+
+
+ 
+# Direction priority & mapping utilities
+ 
+
+def _priorities_for_block_direction(block_direction: str) -> list[str]:
+    """
+    Build a priority list of directions to try based on where the *detected robot* is.
+    Diagonals are preferred when available.
+    """
+    if block_direction == "front":
+        return ["back-left", "back-right", "left", "right", "back"]
+    if block_direction == "back":
+        return ["front-left", "front-right", "left", "right", "front"]
+    if block_direction == "left":
+        return ["back-left", "front-left", "back", "front", "right"]
+    if block_direction == "right":
+        return ["back-right", "front-right", "back", "front", "left"]
+    if block_direction == "front-left":
+        return ["back-right", "right", "back", "front-right", "left"]
+    if block_direction == "front-right":
+        return ["back-left", "left", "back", "front-left", "right"]
+    if block_direction == "back-left":
+        return ["front-right", "right", "front", "back-right", "left"]
+    if block_direction == "back-right":
+        return ["front-left", "left", "front", "back-left", "right"]
+    # fallback
+    return ["back-left", "back-right", "left", "right", "back"]
+
+
+def _make_candidate(curx: float, cury: float, direction: str, margin: float) -> list[float]:
+    """
+    Return a (x, y) temp goal offset from (curx, cury) in any of the 8 directions.
+    Robot frame reminder: +x = left, -x = right, +y = back, -y = front.
+    """
+    if direction == "left":
+        return [curx + margin, cury]
+    if direction == "right":
+        return [curx - margin, cury]
+    if direction == "front":
+        return [curx, cury - margin]
+    if direction == "back":
+        return [curx, cury + margin]
+    if direction == "front-left":
+        return [curx + margin, cury - margin]
+    if direction == "front-right":
+        return [curx - margin, cury - margin]
+    if direction == "back-left":
+        return [curx + margin, cury + margin]
+    if direction == "back-right":
+        return [curx - margin, cury + margin]
+    # fallback: no movement
+    return [curx, cury]
+
+
+_TRIPLET_MAP = {
+    "front-left":  ["front-left", "front", "left"],
+    "front-right": ["front-right", "front", "right"],
+    "back-left":   ["back-left", "back", "left"],
+    "back-right":  ["back-right", "back", "right"],
+    "front":       ["front", "front-left", "front-right"],
+    "back":        ["back", "back-left", "back-right"],
+    "left":        ["left", "front-left", "back-left"],
+    "right":       ["right", "front-right", "back-right"],
+}
+
+# Small probe vectors per sector (robot frame: +x=left, -x=right, +y=back, -y=front)
+_PROBE_VEC = {
+    "left": (+0.1, 0.0),
+    "right": (-0.1, 0.0),
+    "front": (0.0, -0.1),
+    "back": (0.0, +0.1),
+    "front-left": (+0.1, -0.1),
+    "front-right": (-0.1, -0.1),
+    "back-left": (+0.1, +0.1),
+    "back-right": (-0.1, +0.1),
+}
+
+
+def _dir_status_free(dirs, want_dir: str) -> bool:
+    """Check if the requested sector is free given the (x, y, frdiag, brdiag) status tuple."""
+    x_status, y_status, frdiag_status, brdiag_status = dirs
+    if want_dir == "left":
+        return x_status != "left"
+    if want_dir == "right":
+        return x_status != "right"
+    if want_dir == "front":
+        return y_status != "front"
+    if want_dir == "back":
+        return y_status != "back"
+    if want_dir == "front-left":
+        return frdiag_status != "front-left"
+    if want_dir == "front-right":
+        return frdiag_status != "front-right"
+    if want_dir == "back-left":
+        return brdiag_status != "back-left"
+    if want_dir == "back-right":
+        return brdiag_status != "back-right"
+    return True
+
+
+def _dir_is_free_with_new_api(robot_name: str, test_dx: float, test_dy: float, want_dir: str) -> bool:
+    """
+    Use sensor API to confirm the sector is free for this robot.
+    Free only if that exact sector is clear AND no robot is reported in that sector.
+    """
+    dirs, robot_info = check_sensors_for_obstacle(test_dx, test_dy, robot_name)
+    robot_name_hit, robot_dir_hit = robot_info
+    if not _dir_status_free(dirs, want_dir):
+        return False
+    if robot_name_hit and robot_dir_hit == want_dir:
+        return False
+    return True
+
+
+def _dir8_free_triplet(robot_name: str, want_dir: str) -> bool:
+    """
+    A direction is 'free' iff its own sector AND its two related cardinals/diagonal are free.
+    We probe each sector separately to avoid losing info when diagonals get collapsed.
+    """
+    for d in _TRIPLET_MAP[want_dir]:
+        dx, dy = _PROBE_VEC[d]
+        if not _dir_is_free_with_new_api(robot_name, dx, dy, d):
+            return False
+    return True
+
+
+def _vector_to_dir8(dx: float, dy: float) -> str:
+    """
+    Map a (dx, dy) motion vector to one of the 8 sectors used by the sensor API.
+    Robot frame: +x=left, -x=right, +y=back, -y=front.
+    """
+    if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+        return "front"  # arbitrary; won't be used when near zero
+    ax, ay = abs(dx), abs(dy)
+    DIAG_RATIO = 1.5  # favor diagonals unless one axis dominates by 1.5x
+    if ax >= DIAG_RATIO * ay:
+        return "left" if dx > 0 else "right"
+    if ay >= DIAG_RATIO * ax:
+        return "back" if dy > 0 else "front"
+    if dy < 0:
+        return "front-left" if dx > 0 else "front-right"
+    return "back-left" if dx > 0 else "back-right"
+
+
+ 
+# Public API
+ 
+
+async def find_nearest_free_spot(current_position, block_direction, toward_goal, blocking_robot):
+    """
+    Diagonal-aware chooser.
+
+    - Builds a priority list of directions based on where the *detected robot* is.
+    - For each candidate direction:
+        * build a temp goal at a fixed margin,
+        * check that sector is free via the new sensor API,
+        * verify the cell is present in free_grids.txt.
+    - Returns the first valid [x, y] or None.
+    """
+    safe_margin = 2.0  # meters
+    cx, cy = current_position
+
+    # Priority order to try based on where the *robot* was seen
+    try_order = _priorities_for_block_direction(block_direction)
+
+    intent_vectors = {
+        "left": (+0.1, 0.0),
+        "right": (-0.1, 0.0),
+        "front": (0.0, -0.1),
+        "back": (0.0, +0.1),
+        "front-left": (+0.1, -0.1),
+        "front-right": (-0.1, -0.1),
+        "back-left": (+0.1, +0.1),
+        "back-right": (-0.1, +0.1),
+    }
+
+    for d in try_order:
+        # 1) sensor clearance in that direction (avoid walking into another robot/obstacle)
+        if not _dir8_free_triplet(blocking_robot, d):
+            continue
+
+        # 2) build candidate point in that direction
+        cand = _make_candidate(cx, cy, d, safe_margin)
+
+        # 3) ensure candidate is in free_grids.txt
+        if not _candidate_is_in_free_file(cand[0], cand[1]):
+            continue
+
+        print(f"🧭 Candidate via {d}: {cand}")
+        return cand
+
+    print(f"⚠️ No valid parking spot found for {blocking_robot} with block_direction={block_direction}")
+    return None
+
+
+async def request_robot_to_clear(sim, toward_goal, active_robot, blocking_robot, block_direction):
+    """
+    Ask `blocking_robot` to move temporarily to a clear (pre-approved) spot.
+    """
+    print(f"⛔ Asking {blocking_robot} to clear path for {active_robot}")
+
+    controller = OmniRobotController()
+    await controller.init_handles(sim, f"Omni{blocking_robot.lower()}")
+    motion = OmniRobotMotion.RobotMotion(sim, controller.wheels)
+
+    pos = shared.robot_positions[blocking_robot]
+    temp_goal = await find_nearest_free_spot(pos, block_direction, toward_goal, blocking_robot)
+
+    if not temp_goal:
+        print("❌ No valid temp goal found.")
+        return False
+
+    shared.temp_parking[blocking_robot] = {
+        "home": tuple(pos),
+        "park": tuple(temp_goal),
+        "by": active_robot,
+    }
+    print(f"🧭 {blocking_robot} will move temporarily to {temp_goal}")
+
+    if temp_goal:
+        print(f"🧭 {blocking_robot} will move temporarily to {temp_goal}")
+
+        REACH_EPS = 0.12
+        cause_dir = block_direction  # keep the original cause; may replan using it
+
+        while True:
+            # ✅ live pose
+            cur = await controller.get_position()
+            shared.robot_positions[blocking_robot] = (cur[0], cur[1])
+
+            dx = temp_goal[0] - cur[0]
+            dy = temp_goal[1] - cur[1]
+            print(f"temp_goal_y = {temp_goal[1]}, cur_y = {cur[1]}, dy = {dy}")
+
+            # Reached?
+            if abs(dx) < REACH_EPS and abs(dy) < REACH_EPS:
+                await motion.stop()
+                shared.robot_status[blocking_robot] = "idle"
+                print(f"🅿️ {blocking_robot} parked at {temp_goal}")
+                return True
+
+            move_dir8 = _vector_to_dir8(dx, dy)
+
+            # 🔄 live obstacle check in the intended sector (triplet-aware)
+            if not _dir8_free_triplet(blocking_robot, move_dir8):
+                await motion.stop()
+                print(f"⚠️ Path blocked while parking ({move_dir8}). Replanning temp goal...")
+                new_goal = await find_nearest_free_spot((cur[0], cur[1]), cause_dir, toward_goal, blocking_robot)
+                if not new_goal:
+                    print("❌ Could not find an alternative temp goal.")
+                    return False
+                temp_goal = new_goal
+                await asyncio.sleep(0.05)
+                continue
+
+            # Otherwise drive toward current temp_goal
+            move = (
+                "Diagonal"
+                if (abs(dx) > 0.05 and abs(dy) > 0.05)
+                else ("Horizontal" if abs(dx) >= abs(dy) else "Vertical")
+            )
+            vx, vy = await motion.set_velocity(dx, dy, move)
+            print(f"dx={dx}, dy={dy}, vx={vx}, vy={vy}")
+
+            # Refresh both robots' sensors so clearance decisions stay current
+            await fetch_sensor_data(sim, f"{active_robot}_S300_combined_data")
+            await fetch_sensor_data(sim, f"{active_robot}_S3001_combined_data")
+            await fetch_sensor_data(sim, f"{blocking_robot}_S300_combined_data")
+            await fetch_sensor_data(sim, f"{blocking_robot}_S3001_combined_data")
+
+            await asyncio.sleep(0.05)
+
+    # No valid temp goal (not in file) or never cleared
+    return False
+
+
+async def return_parked_robot_after_active_done(sim, active_robot):
+    """
+    After `active_robot` completes its task, return any robot it parked back to its 'home'.
+    """
+    if not hasattr(shared, "temp_parking"):
+        return
+
+    # Collect entries to return that were parked by this active robot
+    to_return = [r for r, st in shared.temp_parking.items() if st.get("by") == active_robot]
+
+    for rob in to_return:
+        st = shared.temp_parking.get(rob, {})
+        home = st.get("home")
+        if not home:
+            continue
+
+        ctrl = OmniRobotController()
+        await ctrl.init_handles(sim, f"Omni{rob.lower()}")
+        motion = OmniRobotMotion.RobotMotion(sim, ctrl.wheels)
+
+        REACH_EPS = 0.12
+        while True:
+            cur = await ctrl.get_position()
+            shared.robot_positions[rob] = (cur[0], cur[1])
+
+            dx = home[0] - cur[0]
+            dy = home[1] - cur[1]
+            if abs(dx) < REACH_EPS and abs(dy) < REACH_EPS:
+                await motion.stop()
+                # cleanup this parking record
+                try:
+                    del shared.temp_parking[rob]
+                except KeyError:
+                    pass
+                break
+
+            move = (
+                "Diagonal"
+                if (abs(dx) > 0.05 and abs(dy) > 0.05)
+                else ("Horizontal" if abs(dx) >= abs(dy) else "Vertical")
+            )
+            await motion.set_velocity(dx, dy, move)
+            await asyncio.sleep(0.05)
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/sensor_fetch.py
+"""
+Utilities to fetch and decode sensor packets from CoppeliaSim string signals.
+
+- Signals are ASCII Base64 strings containing little-endian float32 sequences.
+- Supports payloads of (x, y, z, dist) or (x, y, z) per point.
+- Populates `latest_data` and appends to `all_sensor_data`.
+"""
+
+import base64
+import struct
+from math import sqrt
+
+from sim_app.shared import all_sensor_data, latest_data
+
+
+async def fetch_sensor_data(sim, signal_name: str) -> int:
+    """
+    Fetch and decode a sensor packet for `signal_name`.
+
+    Args:
+        sim: CoppeliaSim remote API object.
+        signal_name (str): The name of the string signal to read.
+
+    Returns:
+        int: Number of decoded points.
+    """
+    # ASCII Base64 text from the sim
+    b64 = await sim.getStringSignal(signal_name)
+    if not b64:
+        latest_data[signal_name] = []
+        return 0
+
+    if isinstance(b64, str):
+        b64 = b64.encode("ascii")
+
+    # Back to raw binary bytes
+    raw = base64.b64decode(b64)
+
+    n = len(raw) // 4
+    if n == 0:
+        latest_data[signal_name] = []
+        return 0
+
+    # Little-endian float32
+    floats = struct.unpack("<" + "f" * n, raw)
+
+    pts = []
+    if n % 4 == 0:
+        # Format: (x, y, z, dist)
+        for i in range(0, len(floats), 4):
+            x, y, z, dist = floats[i : i + 4]
+            pts.append((x, y, z, dist))
+    elif n % 3 == 0:
+        # Format: (x, y, z) — derive dist
+        for i in range(0, len(floats), 3):
+            x, y, z = floats[i : i + 3]
+            pts.append((x, y, z, sqrt(x * x + y * y)))
+    else:
+        latest_data[signal_name] = []
+        return 0
+
+    latest_data[signal_name] = pts
+    all_sensor_data[signal_name].extend(pts)
+    return len(pts)
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+"""
+Global shared state for the sim.
+- Persistent occupancy/cost maps that grow as needed
+- Latest sensor packets (already in robot-local laser_frame)
+- Robot poses/goals/status
+"""
+
+from collections import defaultdict
+import math
+import os
+import numpy as np
+import re
+
+ 
+# Map configuration
+ 
+
+MAP_RESOLUTION = 0.2  # meters / cell
+GRID_SIZE = 225       
+MAP_SIZE_M = GRID_SIZE * MAP_RESOLUTION
+INFLATION_RADIUS_M = 0.10
+FREEZE_MAP = True     # True = use the saved map only; no live updates
+PATH_CLEARANCE_M = 0.25
+
+
+ 
+# Persistent map memory (in RAM)
+ 
+
+# 0=free, 1=hit
+global_occupancy = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.uint8)
+
+# 0.0=free, 1.0=inflated
+global_costmap = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
+
+# File on disk
+MAP_FILE = os.path.join(os.path.dirname(__file__), "map_memory.npz")
+
+OCCUPIED_TXT = os.path.join(os.path.dirname(__file__), "occupied_grids.txt")
+occupied_cells_set = None  # set[(x, y)]
+
+def save_map(path: str = MAP_FILE) -> None:
+    """Persist occupancy + costmap to disk."""
+    np.savez_compressed(
+        path,
+        occupancy=global_occupancy,
+        costmap=global_costmap,
+        res=np.float32(MAP_RESOLUTION),
+    )
+
+
+def load_map(path: str = MAP_FILE) -> None:
+    """Load map from disk if present."""
+    global global_occupancy, global_costmap, GRID_SIZE, MAP_SIZE_M
+    if os.path.exists(path):
+        data = np.load(path)
+        global_occupancy = data["occupancy"].astype(np.uint8)
+        global_costmap = data["costmap"].astype(np.float32)
+        GRID_SIZE = int(global_occupancy.shape[0])
+        MAP_SIZE_M = GRID_SIZE * MAP_RESOLUTION
+
+def load_occupied_txt():
+    """Parse occupied_grids.txt into a set of (x, y) integer tuples."""
+    global occupied_cells_set
+    if occupied_cells_set is not None:
+        return occupied_cells_set
+
+    pat = re.compile(r"\((\d+),\s*(\d+)\)")
+    cells = set()
+    try:
+        with open(OCCUPIED_TXT, "r") as f:
+            for line in f:
+                for m in pat.finditer(line):
+                    x = int(m.group(1))
+                    y = int(m.group(2))
+                    cells.add((x, y))
+    except FileNotFoundError:
+        cells = set()
+    occupied_cells_set = cells
+    return occupied_cells_set
+
+
+def clear_map() -> None:
+    """Reset in-RAM map (does not delete the .npz file)."""
+    global global_occupancy, global_costmap
+    global_occupancy[:] = 0
+    global_costmap[:] = 0.0
+
+
+def maybe_autosave(every_n_updates: int = 50) -> None:
+    """Autosave the map every `every_n_updates` calls."""
+    global _save_counter
+    try:
+        _save_counter += 1
+    except NameError:
+        _save_counter = 1
+    if _save_counter % every_n_updates == 0:
+        save_map()
+
+
+def ensure_map_covers(xs, ys, margin_m: float = 1.0) -> None:
+    """
+    Grow global_occupancy/global_costmap symmetrically if any (x,y) lies
+    outside the current map (plus a margin).
+    """
+    global global_occupancy, global_costmap, GRID_SIZE, MAP_SIZE_M
+
+    half_w = (GRID_SIZE // 2) * MAP_RESOLUTION
+    need = max(max(abs(x) for x in xs), max(abs(y) for y in ys)) + margin_m
+    if need <= half_w:
+        return
+
+    new_half_cells = math.ceil(need / MAP_RESOLUTION)
+    new_size = int(new_half_cells * 2 + 1)
+    pad = (new_size - GRID_SIZE) // 2
+    if pad <= 0:
+        return
+
+    global_occupancy = np.pad(global_occupancy, ((pad, pad), (pad, pad)), mode="constant")
+    global_costmap = np.pad(global_costmap, ((pad, pad), (pad, pad)), mode="constant")
+    GRID_SIZE = new_size
+    MAP_SIZE_M = GRID_SIZE * MAP_RESOLUTION
+
+
+ 
+# Dynamic runtime state
+ 
+
+latest_data = defaultdict(list)
+all_sensor_data = defaultdict(list)
+
+latest_astar_path: list = []
+latest_astar_path_by_robot = defaultdict(list)
+planned_path_by_robot = defaultdict(list)
+executed_path_by_robot = defaultdict(list)
+
+temp_parking = {}
+
+robot_start_positions = {
+    "Rob0": (0.0, 0.0),
+    "Rob1": (0.0, 0.0),
+    "Rob2": (0.0, 0.0),
+}
+
+# Robot world positions (updated by PathExecutor each step)
+robot_positions = {
+    "Rob0": (0.0, 0.0),
+    "Rob1": (0.0, 0.0),
+    "Rob2": (0.0, 0.0),
+}
+
+robot_orientation = {
+    "Rob0": (0.0, 0.0, 0.0),
+    "Rob1": (0.0, 0.0, 0.0),
+    "Rob2": (0.0, 0.0, 0.0),
+}
+
+# Goals per robot
+robot_goal = {
+    "Rob0": None,
+    "Rob1": None,
+    "Rob2": None,
+}
+
+# Status per robot
+robot_status = {
+    "Rob0": "idle",
+    "Rob1": "idle",
+    "Rob2": "idle",
+}
+
+robot_abort = {
+    "Rob0": False,
+    "Rob1": False,
+    "Rob2": False,
+}
+
+pending_home = {
+    "Rob0": None,
+    "Rob1": None,
+    "Rob2": None,
+}
+
+message_log: list = []
+--------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+--------------------------------------------------------------------------------------------------------------------------------
+# sim_app/sim_client.py
+import sys
+import asyncio
+from coppeliasim_zmqremoteapi_client.asyncio import RemoteAPIClient
+
+if sys.platform == 'win32' and sys.version_info >= (3, 8, 0):
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+async def get_sim():
+    """
+    Asynchronously creates and enters a RemoteAPIClient context, then retrieves the 'sim' resource.
+
+    Returns:
+        tuple: A tuple containing the RemoteAPIClient instance and the 'sim' resource.
+    """
+    client = await RemoteAPIClient().__aenter__()
+    sim = await client.require('sim')
+    return client, sim
+--------------------------------------------------------------------------------------------------------------------------------

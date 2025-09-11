@@ -9,7 +9,7 @@ from collections import defaultdict
 import math
 import os
 import numpy as np
-
+import re
 
 # ============================================================================
 # Map configuration
@@ -36,6 +36,8 @@ global_costmap = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
 # File on disk
 MAP_FILE = os.path.join(os.path.dirname(__file__), "map_memory.npz")
 
+OCCUPIED_TXT = os.path.join(os.path.dirname(__file__), "occupied_grids.txt")
+occupied_cells_set = None  # set[(x, y)]
 
 def save_map(path: str = MAP_FILE) -> None:
     """Persist occupancy + costmap to disk."""
@@ -56,6 +58,26 @@ def load_map(path: str = MAP_FILE) -> None:
         global_costmap = data["costmap"].astype(np.float32)
         GRID_SIZE = int(global_occupancy.shape[0])
         MAP_SIZE_M = GRID_SIZE * MAP_RESOLUTION
+
+def load_occupied_txt():
+    """Parse occupied_grids.txt into a set of (x, y) integer tuples."""
+    global occupied_cells_set
+    if occupied_cells_set is not None:
+        return occupied_cells_set
+
+    pat = re.compile(r"\((\d+),\s*(\d+)\)")
+    cells = set()
+    try:
+        with open(OCCUPIED_TXT, "r") as f:
+            for line in f:
+                for m in pat.finditer(line):
+                    x = int(m.group(1))
+                    y = int(m.group(2))
+                    cells.add((x, y))
+    except FileNotFoundError:
+        cells = set()
+    occupied_cells_set = cells
+    return occupied_cells_set
 
 
 def clear_map() -> None:

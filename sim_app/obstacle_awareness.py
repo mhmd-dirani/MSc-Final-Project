@@ -21,7 +21,7 @@ from sim_app.astar_env import meters_to_grid
 # Config
 # ============================================================================
 
-THRESHOLD_M = 1.0  # max range to consider "blocking"
+THRESHOLD_M = 1.2  # max range to consider "blocking"
 DIAG_RATIO = 1.2      # dominance ratio to prefer cardinal over diagonal
 
 # Candidate file locations

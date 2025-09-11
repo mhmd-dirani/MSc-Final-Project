@@ -21,7 +21,7 @@ from sim_app.astar import AStar
 from sim_app.astar_env import AStarEnvironment, grid_to_meters, meters_to_grid
 from sim_app.map_builder import get_planning_costmap
 from sim_app.path_executor import PathExecutor
-from sim_app.path_viz import plot_paths_once
+#from sim_app.path_viz import plot_paths_once
 from sim_app.robot_controller import OmniRobotController
 
 
@@ -37,15 +37,21 @@ CLEAR_START_GOAL_RADIUS = 1
 # -----------------------------------------------------------------------------
 
 def _current_planning_grid() -> np.ndarray:
-    """
-    Build a planning view (no footprint clearing).
-    """
     if shared.global_occupancy is None or shared.global_occupancy.size == 0:
-        return np.zeros((shared.GRID_SIZE, shared.GRID_SIZE), dtype=np.float32)
+        grid = np.zeros((shared.GRID_SIZE, shared.GRID_SIZE), dtype=np.float32)
+    else:
+        grid = get_planning_costmap(
+            inflation_radius_m=shared.INFLATION_RADIUS_M
+        ).astype(np.float32)
 
-    grid = get_planning_costmap(
-        inflation_radius_m=shared.INFLATION_RADIUS_M
-    ).astype(np.float32)
+    # --- NEW: force hard blocks from occupied_grids.txt ---
+    occ = shared.load_occupied_txt()
+    if occ:
+        H, W = grid.shape
+        # NB: list is (x, y) = (col, row); grid is grid[row, col] = grid[y, x]
+        for (gx, gy) in occ:
+            if 0 <= gx < W and 0 <= gy < H:
+                grid[gy, gx] = 1.0  # hard block
     return grid
 
 
@@ -95,7 +101,11 @@ async def plan_path(start_pos, goal_pos, robot_name):
     if not path_g:
         print("❌ No path found during planning!")
         return None, None
-
+    # Validate against grid
+    bad = [(i, (gx, gy), float(grid[gy, gx])) for i, (gx, gy) in enumerate(path_g) if grid[gy, gx] >= 0.99]
+    if bad:
+        print("❌ Planner produced invalid path over hard blocks:", bad[:5], "…")
+        return None, None
     path_m = [grid_to_meters(x, y, grid, res) for (x, y) in path_g]
     print(f"🚦 A* planned path with {len(path_m)} waypoints.")
     shared.latest_astar_path_by_robot[robot_name] = list(path_m)
@@ -169,7 +179,6 @@ async def excute(sim, start_pos, start_ori, robot_name, goal_pos):
     shared.robot_status[robot_name] = "busy"
 
     motion = OmniRobotMotion.RobotMotion(sim, controller.wheels)  # create once
-    t0 = None
     max_replans = 8
     for _ in range(max_replans):
         # hard stop requested? stop wheels and exit
@@ -177,14 +186,7 @@ async def excute(sim, start_pos, start_ori, robot_name, goal_pos):
             shared.robot_abort[robot_name] = False
             await motion.stop()
             shared.robot_status[robot_name] = "idle"
-            if t0 is not None:
-                elapsed = time() - t0
-                msg = f"⏱️ {robot_name} mission aborted after {elapsed:.2f}s"
-                print(msg)
-                shared.message_log.append(msg)
             return "FAILED"
-        if t0 is None:
-            t0 = time()
 
         # A* offloaded so other robots can plan too
         path_in_meters, plan_grid = await plan_path(start_pos, goal_pos, robot_name)
@@ -192,11 +194,6 @@ async def excute(sim, start_pos, start_ori, robot_name, goal_pos):
         if not path_in_meters:
             await motion.stop()
             shared.robot_status[robot_name] = "idle"
-            if t0 is not None:
-                elapsed = time() - t0
-                msg = f"⏱️ {robot_name} mission failed after {elapsed:.2f}s"
-                print(msg)
-                shared.message_log.append(msg)
             return "FAILED"
 
         executor = PathExecutor(sim, robot_name, controller.wheels, controller.robot, plan_grid)
@@ -208,12 +205,7 @@ async def excute(sim, start_pos, start_ori, robot_name, goal_pos):
             shared.robot_abort[robot_name] = False
             await motion.stop()
             shared.robot_status[robot_name] = "idle"
-            plot_paths_once(robot_name)
-            if t0 is not None:
-                elapsed = time() - t0
-                msg = f"⏱️ {robot_name} mission aborted after {elapsed:.2f}s"
-                print(msg)
-                shared.message_log.append(msg)
+            #plot_paths_once(robot_name)
             return "FAILED"
 
         if result == "replanned":
@@ -223,22 +215,12 @@ async def excute(sim, start_pos, start_ori, robot_name, goal_pos):
         if result == "DONE":
             await motion.stop()
             shared.robot_status[robot_name] = "idle"
-            plot_paths_once(robot_name)
-            if t0 is not None:
-                elapsed = time() - t0
-                msg = f"⏱️ {robot_name} mission completed in {elapsed:.2f}s"
-                print(msg)
-                shared.message_log.append(msg)
+            #plot_paths_once(robot_name)
             return "DONE"
 
         break
 
     await motion.stop()
     shared.robot_status[robot_name] = "idle"
-    plot_paths_once(robot_name)
-    if t0 is not None:
-        elapsed = time() - t0
-        msg = f"⏱️ {robot_name} mission ended after {elapsed:.2f}s (fallthrough)"
-        print(msg)
-        shared.message_log.append(msg)
+    #plot_paths_once(robot_name)
     return "FAILED"

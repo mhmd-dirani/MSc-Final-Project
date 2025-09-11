@@ -3,14 +3,14 @@ import asyncio
 import json
 import math
 import os
-import time
+import signal
+import sys
 
 from sim_app.sim_client import get_sim
 from sim_app import shared
 from sim_app.check_nearest_robot import excute
 from sim_app.robot_controller import OmniRobotController
-from sim_app.path_viz import live_plotter
-
+#from sim_app.path_viz import live_plotter
 
 ROBOT_IDS = ["Rob0", "Rob1", "Rob2"]
 ID_TO_MODEL = {"Rob0": "Omnirob0", "Rob1": "Omnirob1", "Rob2": "Omnirob2"}
@@ -19,7 +19,6 @@ GOAL_FILE = "shared_goal.json"
 CMD_FILE = "shared_cmd.json"
 REPLY_FILE = "shared_reply.json"
 
-# Mirror LLM location map (or move into shared if you prefer)
 LOCATION_MAP = {
     "Meetings Table": (-1.500, -7.000),
     "Office Table": (-2.000, 2.000),
@@ -36,35 +35,27 @@ LOCATION_MAP = {
     "Rack 1": (3.000, -2.000),
     "Rack 2": (3.000, -6.000),
     "Rack 3": (3.000, -10.000),
-    "test" : (7.000, -0.700),
+    "test": (7.000, -0.700),
 }
 
-
-# -----------------------------------------------------------------------------
-# Controller & state utilities
-# -----------------------------------------------------------------------------
+# Global shutdown flag
+shutdown_event = asyncio.Event()
 
 async def init_all_controllers():
-    """Initialize all robot controllers and connections."""
-    ctrls = {}
-    conns = {}  # rid -> (client, sim)
+    ctrls, conns = {}, {}
     for rid, model in ID_TO_MODEL.items():
         client, sim = await get_sim()
         ctrl = OmniRobotController()
         await ctrl.init_handles(sim, robot_name=model)
         pos = await ctrl.get_position()
-
         if shared.robot_start_positions[rid] == (0.0, 0.0) or shared.robot_start_positions[rid] is None:
             shared.robot_start_positions[rid] = (pos[0], pos[1])
         shared.robot_positions[rid] = (pos[0], pos[1])
-
         ctrls[rid] = ctrl
         conns[rid] = (client, sim)
     return ctrls, conns
 
-
 async def refresh_all_robot_states(ctrls):
-    """Refresh positions and orientations of all robots."""
     for rid, ctrl in ctrls.items():
         try:
             pos = await ctrl.get_position()
@@ -74,19 +65,12 @@ async def refresh_all_robot_states(ctrls):
         except Exception as e:
             print(f"⚠️ Failed refresh for {rid}: {e}")
 
-
-# -----------------------------------------------------------------------------
-# File IO helpers
-# -----------------------------------------------------------------------------
-
 def try_read_json(path):
-    """Read and delete a JSON file if it exists; return dict or None."""
     if not os.path.exists(path):
         return None
     try:
         with open(path, "r") as f:
             data = json.load(f)
-        # best effort delete
         try:
             os.remove(path)
         except Exception:
@@ -96,23 +80,14 @@ def try_read_json(path):
         print(f"⚠️ Failed to read {path}: {e}")
         return None
 
-
 async def write_reply(obj):
-    """Write a reply JSON file."""
     with open(REPLY_FILE, "w") as f:
         json.dump(obj, f)
 
-
-# -----------------------------------------------------------------------------
-# Command/goal handlers
-# -----------------------------------------------------------------------------
-
 async def handle_goal_file(conns, active_tasks):
-    """Dispatch a goal from GOAL_FILE to a specific or nearest idle robot."""
     data = try_read_json(GOAL_FILE)
     if not data:
         return
-
     (key, goal) = list(data.items())[0]
     if key == "auto":
         candidates = []
@@ -136,13 +111,12 @@ async def handle_goal_file(conns, active_tasks):
     if robot_name not in active_tasks:
         start_pos = shared.robot_positions.get(robot_name, (0.0, 0.0))
         start_ori = shared.robot_orientation.get(robot_name, (0.0, 0.0, 0.0))
-        _client, sim_r = conns[robot_name]  # use this robot's sim
-        task = asyncio.create_task(excute(sim_r, start_pos, start_ori, robot_name, goal))
-        active_tasks[robot_name] = task
-
+        _client, sim_r = conns[robot_name]
+        active_tasks[robot_name] = asyncio.create_task(
+            excute(sim_r, start_pos, start_ori, robot_name, goal)
+        )
 
 async def handle_cmd_file(conns, controllers, active_tasks):
-    """Process commands from CMD_FILE (status/position/stop/go_home/nearest_to_location)."""
     cmd = try_read_json(CMD_FILE)
     if not cmd:
         return
@@ -170,12 +144,14 @@ async def handle_cmd_file(conns, controllers, active_tasks):
         shared.robot_abort[rid] = True
         await write_reply({rid: "stopping"})
 
+    elif ctype == "stop_all":
+        for r in ROBOT_IDS:
+            shared.robot_abort[r] = True
+        shutdown_event.set()
+        await write_reply({"status": "stopping_all"})
+
     elif ctype == "go_home" and rid in ROBOT_IDS:
-        home = shared.robot_start_positions.get(rid)
-        if not home:
-            # fallback to current pose rather than (0,0)
-            home = shared.robot_positions.get(rid)
-        # ask current motion to stop; when it finishes, we’ll launch home as a fresh goal
+        home = shared.robot_start_positions.get(rid) or shared.robot_positions.get(rid)
         shared.robot_abort[rid] = True
         shared.pending_home[rid] = tuple(home)
         await write_reply({rid: {"queued_home_to": home}})
@@ -194,13 +170,14 @@ async def handle_cmd_file(conns, controllers, active_tasks):
                 best = (d, r)
         await write_reply({"label": label, "robot": best[1], "distance": best[0]})
 
-
-# -----------------------------------------------------------------------------
-# Main loop
-# -----------------------------------------------------------------------------
-
 async def run():
-    """Main supervision loop: init, start sim, process goals/commands, schedule tasks."""
+    # Install SIGINT handler only when a loop exists (Unix). On Windows we use KeyboardInterrupt.
+    try:
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGINT, shutdown_event.set)
+    except (NotImplementedError, RuntimeError):
+        pass
+
     if os.path.exists(REPLY_FILE):
         try:
             os.remove(REPLY_FILE)
@@ -209,49 +186,36 @@ async def run():
 
     shared.load_map()
 
-    # build per-robot controllers and connections
     controllers, conns = await init_all_controllers()
 
-    # start the simulation once on any sim (pick the first)
     any_sim = next(iter(conns.values()))[1]
     await any_sim.startSimulation()
     print("✅ Connected & simulation started")
 
-    # live plots
-    for rid in ROBOT_IDS:
-        asyncio.create_task(live_plotter(rid, period_s=0.5))
+    # Track live plotter tasks so we can cancel them on exit
+    #live_tasks = [asyncio.create_task(live_plotter(rid, period_s=0.5)) for rid in ROBOT_IDS]
 
     active_tasks = {}
-
     try:
-        while True:
+        while not shutdown_event.is_set():
             await refresh_all_robot_states(controllers)
-
-            # Move orders
             await handle_goal_file(conns, active_tasks)
-
-            # Queries / stop / go_home / nearest
             await handle_cmd_file(conns, controllers, active_tasks)
 
-            # reap finished tasks
-            done = []
-            for rid, t in active_tasks.items():
+            # reap finished robot tasks
+            for rid, t in list(active_tasks.items()):
                 if t.done():
                     try:
-                        _ = t.result()  # "DONE" or "FAILED" etc.
+                        _ = t.result()
                     except Exception:
                         pass
                     shared.robot_status[rid] = "idle"
                     shared.robot_goal[rid] = None
-                    done.append(rid)
-            for rid in done:
-                del active_tasks[rid]
+                    del active_tasks[rid]
 
-            # if a go_home was queued, launch it now as a brand-new goal
+            # queue go_home if requested
             for rid in ROBOT_IDS:
                 home = shared.pending_home.get(rid)
-
-                
                 if home and rid not in active_tasks and shared.robot_status.get(rid) == "idle":
                     shared.pending_home[rid] = None
                     shared.robot_goal[rid] = tuple(home)
@@ -266,12 +230,29 @@ async def run():
             await asyncio.sleep(0.05)
 
     except KeyboardInterrupt:
-        print("🛑 Stopped by user.")
-        # close all clients cleanly
-        for client, _ in conns.values():
-            await client.__aexit__(None, None, None)
+        # Windows: Ctrl+C lands here
+        print("🛑 Ctrl+C — shutting down…")
+        shutdown_event.set()
+        for r in ROBOT_IDS:
+            shared.robot_abort[r] = True
+
     finally:
-        
+        # Cancel background tasks
+        for t in list(active_tasks.values()):
+            t.cancel()
+        await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+
+        # for t in live_tasks:
+        #     t.cancel()
+        # await asyncio.gather(*live_tasks, return_exceptions=True)
+
+        # Stop sim promptly
+        try:
+            await asyncio.wait_for(any_sim.stopSimulation(), timeout=2.0)
+        except Exception:
+            pass
+
+        # Best-effort save
         try:
             if not shared.FREEZE_MAP:
                 shared.save_map()
@@ -279,12 +260,19 @@ async def run():
         except Exception as e:
             print(f"⚠️ Failed to save map on exit: {e}")
 
-        # close all clients cleanly
+        # Close clients quickly
         for client, _ in conns.values():
-            await client.__aexit__(None, None, None)
+            try:
+                await asyncio.wait_for(client.__aexit__(None, None, None), timeout=1.5)
+            except Exception:
+                pass
 
 if __name__ == "__main__":
-    import sys
+    
     if sys.platform == "win32" and sys.version_info >= (3, 8):
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        # If Ctrl+C happens before loop starts, still exit cleanly
+        raise SystemExit(130)

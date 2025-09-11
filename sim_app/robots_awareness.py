@@ -74,10 +74,10 @@ def _candidate_is_in_free_file(xm: float, ym: float) -> bool:
     res = shared.MAP_RESOLUTION
     gx, gy = meters_to_grid(xm, ym, g, res)
     ok = (gx, gy) in _FREE_GRIDS
-    if not ok:
-        print(f"🚫 candidate ({xm:.3f}, {ym:.3f}) → grid ({gx},{gy}) NOT in free_grids.txt")
-    else:
-        print(f"✅ candidate ({xm:.3f}, {ym:.3f}) → grid ({gx},{gy}) is allowed by free_grids.txt")
+    # if not ok:
+    #     print(f"🚫 candidate ({xm:.3f}, {ym:.3f}) → grid ({gx},{gy}) NOT in free_grids.txt")
+    # else:
+    #     print(f"✅ candidate ({xm:.3f}, {ym:.3f}) → grid ({gx},{gy}) is allowed by free_grids.txt")
     return ok
 
 
@@ -270,7 +270,7 @@ async def find_nearest_free_spot(current_position, block_direction, toward_goal,
         if not _candidate_is_in_free_file(cand[0], cand[1]):
             continue
 
-        print(f"🧭 Candidate via {d}: {cand}")
+        #print(f"🧭 Candidate via {d}: {cand}")
         return cand
 
     print(f"⚠️ No valid parking spot found for {blocking_robot} with block_direction={block_direction}")
@@ -299,7 +299,7 @@ async def request_robot_to_clear(sim, toward_goal, active_robot, blocking_robot,
         "park": tuple(temp_goal),
         "by": active_robot,
     }
-    print(f"🧭 {blocking_robot} will move temporarily to {temp_goal}")
+    
 
     if temp_goal:
         print(f"🧭 {blocking_robot} will move temporarily to {temp_goal}")
@@ -314,7 +314,7 @@ async def request_robot_to_clear(sim, toward_goal, active_robot, blocking_robot,
 
             dx = temp_goal[0] - cur[0]
             dy = temp_goal[1] - cur[1]
-            print(f"temp_goal_y = {temp_goal[1]}, cur_y = {cur[1]}, dy = {dy}")
+            #print(f"temp_goal_y = {temp_goal[1]}, cur_y = {cur[1]}, dy = {dy}")
 
             # Reached?
             if abs(dx) < REACH_EPS and abs(dy) < REACH_EPS:
@@ -344,7 +344,7 @@ async def request_robot_to_clear(sim, toward_goal, active_robot, blocking_robot,
                 else ("Horizontal" if abs(dx) >= abs(dy) else "Vertical")
             )
             vx, vy = await motion.set_velocity(dx, dy, move)
-            print(f"dx={dx}, dy={dy}, vx={vx}, vy={vy}")
+            #print(f"dx={dx}, dy={dy}, vx={vx}, vy={vy}")
 
             # Refresh both robots' sensors so clearance decisions stay current
             await fetch_sensor_data(sim, f"{active_robot}_S300_combined_data")

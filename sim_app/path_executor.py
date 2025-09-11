@@ -159,7 +159,7 @@ class PathExecutor:
         dirs, robot_info = check_sensors_for_obstacle(dx, dy, Robot)
         x_dir, y_dir, frdiag, brdiag = dirs
         robot_name_hit, robot_dir_hit = robot_info
-        print(f"dirs={dirs}, robot={robot_info}")
+        #print(f"dirs={dirs}, robot={robot_info}")
 
         # --- ROBOT obstacle branch ---
         if robot_name_hit:
